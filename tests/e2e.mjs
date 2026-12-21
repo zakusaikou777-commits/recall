@@ -1351,6 +1351,120 @@ await lib.evaluate(async () => {
   await chrome.storage.sync.set({ meta: { ...m, s: { ...m.s, driveOn: false } } });
 });
 
+section('回帰 1.11.1: 入れ直した PC でつなぐと、設定も戻る');
+await freshStore();
+await openLib('all');
+await sw.evaluate(() => {                            // ドライブには、前の PC の設定・カテゴリ・項目がある
+  chrome.identity.getAuthToken = async () => ({ token: 'e2e-token' });
+  const fd = self.__fakeDrive, now = Date.now();
+  fd.files.clear();
+  fd.files.set('old', { id: 'old', name: 'recall-sync.json', version: 7, content: JSON.stringify({
+    app: 'recall', kind: 'drive-sync', v: 1, savedAt: now, wipe: 0, tombs: {}, rich: {},
+    items: [{ id: 'res1', u: 'https://restore.example/1', t: '戻ってくる項目', n: '', c: 'cX', g: [], s: 1, f: 0, b: 1, d: now + 86400000, cr: now, rv: 1, iv: 0, kn: 0, knc: 0, up: now }],
+    meta: { cats: [{ id: 'c0', name: '未分類', color: '#94a3b8' }, { id: 'cX', name: '株主優待', color: '#3E6CA3' }, { id: 'cY', name: '使っていない分類', color: '#57845A' }],
+      s: { steps: [2, 5, 14], hour: 21, notify: false, knUrl: 'https://kn-restore.example/kininari.html', driveOn: true } }
+  }) });
+});
+const metaNow = () => lib.evaluate(async () => (await chrome.storage.sync.get('meta')).meta);
+const setPick = (m) => JSON.stringify([m.s.steps, m.s.hour, m.s.notify, m.s.knUrl, m.s.driveOn, m.cats.map(c => c.name)]);
+const wantSet = JSON.stringify([[2, 5, 14], 21, false, 'https://kn-restore.example/kininari.html', true, ['未分類', '株主優待', '使っていない分類']]);
+await lib.click('#btnSettings'); await lib.waitForTimeout(800);
+await lib.click('#gdConnect');
+await waitUntil(gdDone, 15000);
+ok('設定を戻したと伝える', (await lib.locator('#gdMsg').innerText()).includes('カテゴリと設定を戻し'));
+eq2('回帰: 間隔・通知時刻・気になり帳の URL・使っていないカテゴリも戻る', setPick(await metaNow()), wantSet);
+eq2('開いている設定の欄にも出る', await lib.inputValue('#sHour'), '21');
+await lib.locator('#setDlg button[value=close]').click(); await lib.waitForTimeout(1500);
+eq2('回帰: 設定を閉じても、戻した設定を初期値で上書きしない', setPick(await metaNow()), wantSet);
+// 触った欄だけが保存される（ほかの PC で変わった設定を巻き戻さない）
+await lib.click('#btnSettings'); await lib.waitForTimeout(500);
+await lib.selectOption('#sHour', '8');
+await lib.evaluate(async () => { const m = (await chrome.storage.sync.get('meta')).meta; await chrome.storage.sync.set({ meta: { ...m, s: { ...m.s, steps: [3, 9] } } }); });
+await lib.waitForTimeout(600);
+await lib.locator('#setDlg button[value=close]').click(); await lib.waitForTimeout(1500);
+eq2('触った欄だけを保存する', JSON.stringify([(await metaNow()).s.hour, (await metaNow()).s.steps]), '[8,[3,9]]');
+await lib.evaluate(async () => { const m = (await chrome.storage.sync.get('meta')).meta; await chrome.storage.sync.set({ meta: { ...m, s: { ...m.s, driveOn: false } } }); });
+
+section('回帰 1.11.1: 設定を一度閉じたあとの読み込みでも、カテゴリ名が戻る');
+await freshStore();
+await openLib('all');
+await lib.click('#btnSettings'); await lib.waitForTimeout(400);
+await lib.locator('#setDlg button[value=close]').click(); await lib.waitForTimeout(1200);
+await lib.evaluate(async () => { const m = (await chrome.storage.sync.get('meta')).meta; if (!m) await chrome.storage.sync.set({ meta: { cats: [] } }); });
+await lib.click('#btnSettings'); await lib.waitForTimeout(400);
+await lib.setInputFiles('#impFile', { name: 'cats.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify({
+  app: 'recall', items: [{ id: 'imp1', u: 'https://import.example/1', t: '読み込む項目', c: 'c3' }],
+  meta: { cats: [{ id: 'c0', name: '未分類', color: '#94a3b8' }, { id: 'c3', name: '業務', color: '#111111' }] }
+})) });
+await waitUntil(async () => (await lib.locator('#setMsg').innerText()).includes('読み込みました'), 8000);
+eq2('回帰: 変えたカテゴリ名が戻る', ((await metaNow()).cats.find(c => c.id === 'c3') || {}).name, '業務');
+await lib.locator('#setDlg button[value=close]').click(); await lib.waitForTimeout(1000);
+
+section('回帰 1.11.1: 間隔と、集中復習のキー操作');
+await freshStore();
+await seedItems(1, { prefix: 'iv', title: '間隔' });
+await openLib('all');
+const daysTo = (d) => Math.round((new Date(d).setHours(0, 0, 0, 0) - new Date().setHours(0, 0, 0, 0)) / 86400000);
+const openEditOf = async (t) => { await lib.locator('#list .card', { hasText: t }).first().locator('button', { hasText: '編集' }).click(); await lib.waitForTimeout(300); };
+await openEditOf('間隔 0');
+await lib.selectOption('#eIv', '1');
+await lib.click('#eSave');
+await waitUntil(async () => (await readItems())[0].iv === 1);
+eq2('回帰: 編集で「毎日」に変えると、次回は明日になる', daysTo((await readItems())[0].d), 1);
+await lib.waitForTimeout(500);
+await openEditOf('間隔 0');
+const inTen = new Date(Date.now() + 10 * 86400000);
+await lib.fill('#eDue', `${inTen.getFullYear()}-${String(inTen.getMonth() + 1).padStart(2, '0')}-${String(inTen.getDate()).padStart(2, '0')}`);
+await lib.selectOption('#eIv', '7');
+await lib.click('#eSave');
+await waitUntil(async () => (await readItems())[0].iv === 7);
+eq2('自分で入れた日付は、間隔を変えても引き直さない', daysTo((await readItems())[0].d), 10);
+await freshStore();
+await seedItems(2, { prefix: 'key', title: 'キー', due: true, b: 2 });
+await openLib('review');
+await lib.click('#startReview'); await lib.waitForTimeout(600);
+await lib.locator('#fClose').focus();
+for (let i = 0; i < 10 && (await lib.evaluate(() => document.activeElement.id)) !== 'fAgain'; i++) await lib.keyboard.press('Tab');
+eq2('Tab で「まだ」を選べる', await lib.evaluate(() => document.activeElement.id), 'fAgain');
+await lib.keyboard.press('Enter');
+await waitUntil(async () => (await readItems()).find(i => i.t === 'キー 0').rv === 3);
+eq2('回帰: Tab で「まだ」を選んで Enter を押すと「まだ」になる', (await readItems()).find(i => i.t === 'キー 0').b, 0);
+await lib.waitForTimeout(700);
+await lib.mouse.click(5, 5);
+await lib.keyboard.press('Enter');
+await waitUntil(async () => (await readItems()).find(i => i.t === 'キー 1').rv === 3);
+eq2('ボタンを選んでいなければ、Enter は「覚えた」のまま', (await readItems()).find(i => i.t === 'キー 1').b, 3);
+
+section('回帰 1.11.1: ポップアップで更新しても、URL と間隔を変えない');
+await freshStore();
+await seedItems(1, { prefix: 'pop', title: 'ポップ' });
+await lib.evaluate(async () => { const [k, v] = Object.entries(await chrome.storage.local.get(null)).find(([x]) => x.startsWith('L:')); await chrome.storage.local.set({ [k]: { ...v, iv: 5 } }); });
+const popItem = (await readItems())[0];
+const popUp = await ctx.newPage();
+watch(popUp, 'popup-1111');
+await popUp.addInitScript(`chrome.tabs.query = (i, cb) => { const f = [{ id: 99998, url: 'https://regress.example/pop/0?utm_source=mail', title: 'ポップ 0' }]; return cb ? cb(f) : Promise.resolve(f); }; window.close = () => {};`);
+await popUp.goto(url('popup.html')); await popUp.waitForTimeout(900);
+eq2('一覧に無い間隔（5日ごと）も選ばれている', await popUp.inputValue('#iv'), '5');
+await popUp.fill('#note', '書き足した');
+await popUp.click('#save');
+await waitUntil(async () => (await readItems())[0].n === '書き足した');
+const popAfter = (await readItems())[0];
+eq2('回帰: 保存済みの URL を、今のタブの URL で書き換えない', popAfter.u, 'https://regress.example/pop/0');
+eq2('回帰: 間隔と次回の予定はそのまま', JSON.stringify([popAfter.iv, popAfter.d]), JSON.stringify([5, popItem.d]));
+await popUp.close();
+
+section('回帰 1.11.1: ほかの PC から届いた同じページは1件にまとめる');
+await freshStore();
+await seedItems(1, { prefix: 'same', title: 'この PC' });
+await lib.waitForTimeout(1800);
+await lib.evaluate(async () => {
+  const n = Date.now();
+  await chrome.storage.local.set({ 'L:zzother': { id: 'zzother', u: 'https://regress.example/same/0?utm_source=x', t: 'ほかの PC', n: 'あちらのメモ', c: 'c0', g: ['追加'], s: 0, f: 0, b: 0, d: n, cr: n, rv: 0, iv: 0, kn: 0, knc: 0, up: n } });
+});
+ok('回帰: 数秒で1件になる', await waitUntil(async () => (await itemCount()) === 1, 8000));
+const sameOne = (await readItems())[0];
+eq2('メモとタグは引き継ぎ、復習の進み具合は残る', JSON.stringify([sameOne.n, sameOne.g, sameOne.rv]), JSON.stringify(['あちらのメモ', ['追加'], 2]));
+
 section('1.11.0: 気になり帳と合わせる（設定のボタン）');
 // 実際に合わせる動き（気になり帳のタブ・iframe・裏タブ・自動のきっかけ）は tests/e2e-kn-sync.mjs で、
 // テスト用の気になり帳へのサイト権限を付けた拡張機能で確かめる。ここは権限の無いふつうの状態

@@ -2,7 +2,7 @@
    Recall — 保存ポップアップ
    ============================================================ */
 import {
-  getAll, putItem, putRich, removeItems, setMeta, makeItem, normalizeUrl, normalizeTags, pickCat,
+  getAll, putItem, putRich, removeItems, setMeta, makeItem, normalizeUrl, normalizeTags, pickCat, dueForInterval,
   domainOf, faviconUrl, fmtDate, isDue, tagCounts, review, resume, isSavableUrl,
   thumbOf, youtubeId, fmtDuration,
   PRESET_INTERVALS, CAT_COLORS, newId, STATUS, STATUS_LABEL, LIMITS, clip
@@ -25,12 +25,6 @@ async function init() {
   tab = q[0] || null;
   ({ items, meta, rich: richAll } = await getAll());
 
-  $('iv').innerHTML = '';
-  for (const p of PRESET_INTERVALS) {
-    const o = document.createElement('option');
-    o.value = String(p.v); o.textContent = p.label;
-    $('iv').appendChild(o);
-  }
 
   const url = tab && tab.url ? tab.url : '';
   const blocked = !isSavableUrl(url);
@@ -44,6 +38,7 @@ async function init() {
   current = url ? items.find(i => normalizeUrl(i.u) === normalizeUrl(url)) || null : null;
   rich = current ? { ...(richAll[current.id] || {}) } : {};
 
+  fillIv(0);
   if (blocked) {
     $('state').textContent = url ? 'このページは保存できません' : 'ページを取得できませんでした';
     $('save').disabled = true;
@@ -55,7 +50,7 @@ async function init() {
     $('note').value = current.n || '';
     tags = [...(current.g || [])];
     catId = current.c;
-    $('iv').value = String(current.iv || 0);
+    fillIv(current.iv);
     $('del').classList.remove('hidden');
     $('save').textContent = '更新';
     renderSavedInfo();
@@ -63,7 +58,7 @@ async function init() {
     $('title').value = clip(tab.title || url, LIMITS.title);
     const remembered = meta.dom[domainOf(url)];
     catId = pickCat(meta, remembered, meta.s.defaultCat);
-    $('iv').value = String(meta.s.defaultInterval || 0);
+    fillIv(meta.s.defaultInterval);
     if (remembered && catId === remembered) $('catHint').textContent = '前回このサイトで使ったカテゴリ';
   }
 
@@ -90,6 +85,19 @@ async function init() {
     const page = await pageMetaPromise;
     applyPageMeta(page, url, tab);
   }
+}
+
+/** 間隔の選択肢。一覧に無い間隔（5日ごと など）も選べるようにする（無いと「自動」に変わって保存されてしまう） */
+function fillIv(value) {
+  const v = Math.max(0, Number(value) || 0);
+  const list = PRESET_INTERVALS.some(p => p.v === v) ? PRESET_INTERVALS : [...PRESET_INTERVALS, { v, label: `${v}日ごと` }];
+  $('iv').innerHTML = '';
+  for (const p of list) {
+    const o = document.createElement('option');
+    o.value = String(p.v); o.textContent = p.label;
+    $('iv').appendChild(o);
+  }
+  $('iv').value = String(v);
 }
 
 /** 読み取った情報を画面に反映する。保存が先に走っていても後追いで足せる */
@@ -381,7 +389,9 @@ async function save() {
     const wasExisting = !!current;
     let base = {
       ...(current || {}),
-      u: url,
+      // 保存済みの項目は、保存したときの URL のままにする。同じページを ?utm_… や &t=… 付きで開いただけで
+      // 書き換えると、余計な印の付いた URL になるうえ、気になり帳のメモと URL が合わなくなり、分類が届かなくなる
+      u: current ? current.u : url,
       t: $('title').value.trim() || url,
       n: $('note').value,
       c: meta.cats.some(c => c.id === catId) ? catId : meta.cats[0].id,
@@ -389,7 +399,7 @@ async function save() {
       iv: Number($('iv').value)
     };
     const ivChanged = current && Number(current.iv || 0) !== base.iv;
-    if (ivChanged) base.d = undefined;                       // 間隔を変えたら次回予定を引き直す
+    if (ivChanged) base.d = dueForInterval({ ...current, iv: base.iv }, meta);   // 間隔を変えたら次回予定を引き直す
 
     let item = makeItem(base, meta);
     if (current) {
