@@ -1038,6 +1038,26 @@ const migratedOnB = await onPcB(async () => {
 });
 eq('回帰: 移行先で二重にならない', migratedOnB.length, 5);
 
+console.log('\n--- この日の状態から戻す: 書き換わった項目 ---');
+{
+  const day = (x, more = {}) => S.makeItem({ id: x, u: `https://day.example/${x}`, t: `題 ${x}`, n: 'メモ', c: 'c1', g: ['a'], s: 1, b: 2, d: 5000, cr: 1000, rv: 2, ...more }, meta);
+  const same = day('same'), was = day('chg'), cur = { ...was, t: '別の題', n: '', rv: 7, b: 4, up: 9, kn: 3, knc: 1, knk: 'abcdef0123' };
+  const back = S.planRevert([same, cur, day('new')], [day('same'), was, day('gone')], meta);
+  eq('書き換わったものだけを挙げる（消えた分・あとから足した分・同じ分は入れない）', back.map(b => b.item.id), ['chg']);
+  eq('中身はその日のもの', [back[0].item.t, back[0].item.n, back[0].item.rv, back[0].item.b], ['題 chg', 'メモ', 2, 2]);
+  eq('気になり帳へ送った印と保存した日時は、いまのもの', [back[0].item.kn, back[0].item.knc, back[0].item.knk, back[0].item.cr], [3, 1, 'abcdef0123', 1000]);
+  eq('いまの項目そのものは書き換えない', cur.t, '別の題');
+  // キーの順や、古い形式で欄が無いだけの違いは「変わった」に数えない
+  const { iv, f, ...old } = day('same');
+  eq('欄が無いだけなら、変わったことにしない', S.planRevert([same], [old], meta).length, 0);
+  // その日の URL を、いまは別の項目が使っている
+  const moved = { ...day('m'), u: 'https://day.example/moved', t: '移した' }, other = { ...day('o'), u: 'https://day.example/m' };
+  const b2 = S.planRevert([moved, other], [day('m')], meta);
+  eq('同じページが二重になるときは、URL はいまのまま', [b2[0].item.t, b2[0].item.u], ['題 m', 'https://day.example/moved']);
+  eq('URL が使えない・id が無い・同じ id が2つでも壊れない',
+    S.planRevert([cur], [{ ...was, u: 'javascript:alert(1)' }, { u: was.u, t: 'x' }, null, was, { ...was, t: '二つ目' }], meta).map(b => b.item.t), ['題 chg']);
+}
+
 console.log('\n--- バックアップの設定を読み込む ---');
 const curS = structuredClone(S.DEFAULT_META.s);
 const san = S.sanitizeSettings({
