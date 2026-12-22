@@ -1113,6 +1113,35 @@ export function planImport(existing, incoming, meta) {
   return { add, dup, invalid };
 }
 
+/** 「この日の状態から戻す」で見比べる・戻す欄。保存した日時と、気になり帳へ送った印（kn・knc・knk）は、いまのまま */
+const REVERT_KEYS = ['u', 't', 'n', 'c', 'g', 's', 'f', 'b', 'd', 'rv', 'iv'];
+
+/**
+ * いまもある項目のうち、バックアップのときと中身が違うもの（純粋な関数）。
+ * item は「いまの項目に、バックアップの中身を重ねたもの」。保存し直せば、その日の内容に戻る。
+ * 戻す URL と同じページがほかの項目にあるときは、二重にならないよう URL はいまのままにする。
+ * @returns {Array<{item: object, now: object}>}
+ */
+export function planRevert(existing, incoming, meta) {
+  const byId = new Map((existing || []).map(i => [String(i.id), i]));
+  const urls = new Map((existing || []).map(i => [normalizeUrl(i.u), String(i.id)]));
+  const out = [], seen = new Set();
+  for (const raw of (Array.isArray(incoming) ? incoming : [])) {
+    if (!raw || typeof raw !== 'object' || raw.id == null || raw.id === '') continue;
+    const id = String(raw.id), now = byId.get(id);
+    if (!now || seen.has(id)) continue;
+    const old = makeItem(raw, meta), cur = makeItem(now, meta);   // 両方を同じ形にそろえてから比べる
+    if (!isSavableUrl(old.u)) continue;
+    const owner = urls.get(normalizeUrl(old.u));
+    if (owner !== undefined && owner !== id) old.u = cur.u;
+    if (REVERT_KEYS.every(k => JSON.stringify(old[k]) === JSON.stringify(cur[k]))) continue;
+    seen.add(id);
+    urls.set(normalizeUrl(old.u), id);
+    out.push({ item: { ...now, ...Object.fromEntries(REVERT_KEYS.map(k => [k, old[k]])) }, now });
+  }
+  return out;
+}
+
 /**
  * バックアップの設定を、いまの設定に重ねる（純粋な関数）。知っている項目だけを、型と範囲を確かめて取り込む。
  * @param {object} raw バックアップの meta.s

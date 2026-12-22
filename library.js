@@ -5,7 +5,7 @@ import {
   getAll, putItems, removeItems, restoreItems, replaceMeta, review, resume, isDue, usage,
   domainOf, faviconUrl, fmtDate, tagCounts, matches, normalizeTags, clip, wipeAll,
   thumbOf, youtubeId, fmtDuration, syncPush, isSavableUrl, csvCell, startOfToday, normalizeUrl,
-  planImport, sanitizeSettings, syncMaxOf, setMeta, isDefaultCats, knSkipAfter, dueForInterval,
+  planImport, planRevert, sanitizeSettings, syncMaxOf, setMeta, isDefaultCats, knSkipAfter, dueForInterval,
   STATUS, STATUS_LABEL, PRESET_INTERVALS, CAT_COLORS, DEFAULT_STEPS,
   newId, LIMITS
 } from './store.js';
@@ -20,7 +20,8 @@ let items = [], meta = null, rich = {};
 let view = 'all', activeTag = null, query = '', sort = 'new';
 let selMode = false, selection = new Set();
 let focusQueue = [], focusIdx = 0;
-let muteReload = false;
+let focusSeen = new Map();   // 集中復習を始めたときの、項目ごとの答えの状態（answerState）
+let mutes = 0, missed = false, loadGen = 0;   // muted・reloadFromStorage を参照
 // 二度押し対策。保存・削除の最中と、ダブルクリックの2回目は受け付けない
 // （1回目で一覧が詰まると、2回目が「見ていない次のカード」に当たってしまう）
 let deleting = false, cardBusy = false, focusBusy = false, focusShownAt = 0;
@@ -65,15 +66,50 @@ async function boot() {
   await showUpdateNotice();
 
   chrome.storage.onChanged.addListener(async (_c, area) => {
-    if ((area !== 'sync' && area !== 'local') || muteReload) return;
+    if (area !== 'sync' && area !== 'local') return;
     if (Object.keys(_c).every(k => k === 'lastNotified')) return;
     // 気になり帳と合わせた記録だけが変わったときは、一覧は描き直さない（設定を開いていれば状態だけ更新）
     if (Object.keys(_c).every(k => k === 'lastNotified' || k === KN_SYNC_KEY)) { if ($('setDlg').open) renderKnSyncState(); return; }
-    ({ items, meta, rich } = await getAll());
-    // 埋め込み動画を見ている最中に作り直すと再生が止まるので、そのときは描き直さない
-    if (document.querySelector('.thumb.playing')) { renderUsage(); return; }
-    render();
+    await reloadFromStorage();
   });
+}
+
+/* ---------- 保存されている内容の読み直し ---------- */
+
+/** 項目の中身（並びとキーの順は見ない）。ストレージを通るとキーの順が変わるので、そろえてから比べる */
+const canon = (v) => JSON.stringify(v, (_k, x) =>
+  (x && typeof x === 'object' && !Array.isArray(x)) ? Object.fromEntries(Object.keys(x).sort().map(k => [k, x[k]])) : x);
+const snapshotOf = (o) => canon({ i: Object.fromEntries(o.items.map(x => [x.id, x])), m: o.meta, r: o.rich });
+
+/**
+ * ストレージの変更を受けて読み直す。自分で保存している最中（muted）は後回しにして、終わってから読み直す。
+ * quiet: 後回しにした分の読み直し。自分の保存だけなら画面と同じ中身なので、描き直さない
+ */
+async function reloadFromStorage(quiet = false) {
+  if (mutes) { missed = true; return; }
+  const gen = ++loadGen;
+  const got = await getAll();
+  if (mutes) { missed = true; return; }        // 読んでいる間に保存が始まった（読んだのは保存前の内容かもしれない）
+  if (gen !== loadGen) return;                  // あとから始まった読み直しに任せる
+  if (quiet && snapshotOf(got) === snapshotOf({ items, meta, rich })) return;
+  ({ items, meta, rich } = got);
+  // 埋め込み動画を見ている最中に作り直すと再生が止まるので、そのときは描き直さない
+  if (document.querySelector('.thumb.playing')) { renderUsage(); return; }
+  render();
+}
+
+/**
+ * 自分で保存する。そのあいだは変更の知らせで読み直さない（先に描いた画面が、書き終わる前の内容に戻らないように）。
+ * 以前は知らせを捨てていたので、保存の最中（1秒近くかかることがある）にほかの PC や別の画面の変更が届くと、
+ * 次に何か変わるまで古いまま表示していた。いまは終わってから読み直す
+ */
+async function muted(fn) {
+  mutes++;
+  try { return await fn(); }
+  finally {                                     // 失敗しても止めたままにしない
+    mutes--;
+    if (!mutes && missed) { missed = false; setTimeout(() => reloadFromStorage(true), 0); }
+  }
 }
 
 /* ---------- ルーティング ---------- */
@@ -303,20 +339,20 @@ function card(it) {
   star.className = 'star' + (it.f ? ' on' : ''); star.textContent = it.f ? '★' : '☆';
   star.title = 'お気に入り';
   // ダブルクリックで2回切り替わって元に戻らないよう、ほかのボタンと同じく連打を受け付けない
-  star.onclick = cardAction(() => save([{ ...it, f: it.f ? 0 : 1 }]));
+  star.onclick = cardAction(() => { const x = nowOf(it); return x && save([{ ...x, f: it.f ? 0 : 1 }]); });
   acts.appendChild(star);
 
   if (it.s === STATUS.NEW || it.s === STATUS.LEARNING) {
-    acts.appendChild(btn('覚えた', 'btn sm', cardAction(() => save([review(it, 'ok', meta)]))));
-    acts.appendChild(btn('まだ', 'btn sm ghost', cardAction(() => save([review(it, 'again', meta)]))));
+    acts.appendChild(btn('覚えた', 'btn sm', cardAction(() => answerCard(it, 'ok'))));
+    acts.appendChild(btn('まだ', 'btn sm ghost', cardAction(() => answerCard(it, 'again'))));
   } else if (it.s === STATUS.DONE) {
-    acts.appendChild(btn('再開', 'btn sm ghost', cardAction(() => save([resume(it, meta, 0)]))));
+    acts.appendChild(btn('再開', 'btn sm ghost', cardAction(() => { const x = nowOf(it); return x && save([resume(x, meta, 0)]); })));
   } else {
-    acts.appendChild(btn('戻す', 'btn sm ghost', cardAction(() => save([resume(it, meta, 0)]))));
+    acts.appendChild(btn('戻す', 'btn sm ghost', cardAction(() => { const x = nowOf(it); return x && save([resume(x, meta, 0)]); })));
   }
-  acts.appendChild(btn('編集', 'btn sm ghost', () => openEdit(it)));
+  acts.appendChild(btn('編集', 'btn sm ghost', () => { const x = nowOf(it); if (x) openEdit(x); }));
   // ダブルクリックの2回目は無視する（1回目で一覧が詰まり、次のカードの削除ボタンが指の下に来る）
-  const del = btn('削除', 'btn sm ghost del', (e) => { if (!isRepeatClick(e)) deleteItems([it]); });
+  const del = btn('削除', 'btn sm ghost del', (e) => { const x = isRepeatClick(e) ? null : nowOf(it); if (x) deleteItems([x]); });
   del.title = '削除（直後なら「元に戻す」で戻せます）';
   acts.appendChild(del);
   el.appendChild(acts);
@@ -397,6 +433,28 @@ function cardAction(fn) {
   };
 }
 
+/**
+ * カードの項目の、いまの内容。動画を見ている間などは一覧を描き直さないので、カードを作ったときの内容（it）のまま
+ * 保存すると、そのあとに届いた変更を消してしまう。もう無ければ（ほかで消された）描き直して null
+ */
+function nowOf(it) {
+  const x = items.find(i => i.id === it.id);
+  if (!x) render();
+  return x || null;
+}
+
+/** 答えの状態。これが変わっていれば、表示したあとに別の画面・ほかの PC で答えた（完了・アーカイブにした） */
+const answerState = (it) => `${it.rv || 0}/${it.s}`;
+const ALREADY = 'この項目は、ほかの画面かほかの PC で答え済みです。二重に数えないよう、いまの答えは記録しませんでした。';
+
+/** 一覧の「覚えた」「まだ」 */
+function answerCard(it, result) {
+  const x = nowOf(it);
+  if (!x) return false;
+  if (answerState(x) !== answerState(it)) { render(); if (!undoFn) showToast(ALREADY); return false; }
+  return save([review(x, result, meta)]);
+}
+
 async function renderUsage() {
   const u = await usage();
   const pct = Math.min(100, Math.round(u.pct * 100));
@@ -420,9 +478,7 @@ async function save(changed) {
   }
   render();
 
-  muteReload = true;
-  const res = await putItems(changed);
-  muteReload = false;
+  const res = await muted(() => putItems(changed));
 
   if (!res.ok) {
     for (const c of changed) {                       // 失敗したら元に戻す
@@ -440,9 +496,7 @@ async function save(changed) {
 }
 
 async function removeMany(ids) {
-  let res;
-  try { muteReload = true; res = await removeItems(ids); }
-  finally { muteReload = false; }                       // 失敗しても購読を止めたままにしない
+  const res = await muted(() => removeItems(ids));
   if (!res || !res.ok) { alert((res && res.error) || '削除に失敗しました'); return false; }
   items = items.filter(i => !ids.includes(i.id));
   for (const id of ids) { selection.delete(id); delete rich[id]; }
@@ -496,9 +550,7 @@ async function restoreGroup(g) {
   // 消している間に気になり帳へ送り終えていた分は、送った印ごと戻す（もう一度送ると二重になる）
   const sent = await takeSentWhileGone(ids);
   const list = g.items.map(i => (sent[i.id] ? { ...i, ...sent[i.id] } : i));
-  let res;
-  try { muteReload = true; res = await restoreItems(list, Object.keys(g.rich).length ? g.rich : undefined); }
-  finally { muteReload = false; }
+  const res = await muted(() => restoreItems(list, Object.keys(g.rich).length ? g.rich : undefined));
   if (!res || !res.ok) { alert((res && res.error) || '元に戻せませんでした'); return; }
   const nonces = {};
   for (const q of g.queued) if (q && q.id && q.k) nonces[q.id] = q.k;
@@ -634,7 +686,9 @@ function toDateInput(ts) {
 /* ---------- 集中復習 ---------- */
 
 function startFocus() {
-  focusQueue = filtered().map(i => i.id);
+  const list = filtered();
+  focusQueue = list.map(i => i.id);
+  focusSeen = new Map(list.map(i => [i.id, answerState(i)]));
   focusIdx = 0;
   if (!focusQueue.length) return;
   $('focus').classList.remove('hidden');
@@ -648,8 +702,16 @@ function endFocus() {
   render();
 }
 
+/** 集中復習を始めたあとに、別の画面・ほかの PC で答えられた項目か（この画面で答えた項目には、もう戻らない） */
+const answeredElsewhere = (it) => focusSeen.get(it.id) !== answerState(it);
+
 function showFocus() {
-  while (focusIdx < focusQueue.length && !items.find(i => i.id === focusQueue[focusIdx])) focusIdx++;
+  // 消えた項目と、ほかで答え済みになった項目は飛ばす（もう一度答えると、復習の回数と段階が二重に進む）
+  while (focusIdx < focusQueue.length) {
+    const x = items.find(i => i.id === focusQueue[focusIdx]);
+    if (x && !answeredElsewhere(x)) break;
+    focusIdx++;
+  }
   if (focusIdx >= focusQueue.length) return endFocus();
   const it = items.find(i => i.id === focusQueue[focusIdx]);
   const cat = catById(it.c);
@@ -705,7 +767,9 @@ function focusAnswer(result, e) {
   return focusGuard(e, async () => {
     const id = focusQueue[focusIdx];
     const it = items.find(i => i.id === id);
-    if (it) await save([review(it, result, meta)]);
+    // カードを出しているあいだに、ほかで答えられていた。数えずに次へ
+    if (it && answeredElsewhere(it)) { if (!undoFn) showToast(ALREADY); }
+    else if (it) await save([review(it, result, meta)]);
     focusNext(id);
   });
 }
@@ -988,9 +1052,7 @@ function renderCatEditor() {
 }
 
 async function saveMeta() {
-  let res;
-  try { muteReload = true; res = await replaceMeta(meta); }
-  finally { muteReload = false; }                       // 例外でも購読を止めたままにしない
+  const res = await muted(() => replaceMeta(meta));
   if (!res || !res.ok) { alert((res && res.error) || '設定の保存に失敗しました'); return false; }
   meta = res.meta;
   return true;
@@ -1031,8 +1093,11 @@ async function importJson(file) {
   await importData(data, $('setMsg'));
 }
 
-/** 読み込み（JSON ファイルと、Google ドライブのバックアップの両方から使う）。結果は out に書く */
-async function importData(data, out) {
+/**
+ * 読み込み（JSON ファイルと、Google ドライブのバックアップの両方から使う）。結果は out に書く。
+ * day: 「この日の状態から戻す」の日付。そのあとに書き換わった項目も、その日の内容に戻すか尋ねる
+ */
+async function importData(data, out, day = '') {
   try {
     const incoming = Array.isArray(data && data.items) ? data.items : [];
     let importNote = '', settingsNote = '';
@@ -1080,10 +1145,19 @@ async function importData(data, out) {
       const r = incomingRich[oldId];             // ID が変わってもサムネイル情報を引き継ぐ
       if (r && typeof r === 'object') addRich[item.id] = r;
     }
-    const list = add.map(a => a.item);
+    // その日のあとに書き換わった項目。以前は「すでにある」として数えるだけで、元に戻らなかった
+    const back = day ? planRevert(existing, incoming, meta) : [];
+    const names = back.slice(0, 5).map(b => `・${clip(b.now.t, 34)}`).join('\n') + (back.length > 5 ? `\n　…ほか ${back.length - 5} 件` : '');
+    const revert = back.length > 0 && confirm(
+      `${day} のあとに変わった項目が ${back.length} 件あります。\n${names}\n\nその日の内容（題名・メモ・分類・復習の進み具合など）に戻しますか？ いまの内容は上書きされます。\n\n` +
+      '［キャンセル］を押すと、変わった項目はいまのまま残し、無くなった項目だけを戻します。\n（その日のあとに足した項目は、どちらを選んでも残ります）');
+    if (revert) for (const b of back) {
+      const r = incomingRich[b.item.id];
+      if (r && typeof r === 'object') addRich[b.item.id] = r;
+    }
+    const list = [...add.map(a => a.item), ...(revert ? back.map(b => b.item) : [])];
     let done = 0, failure = '';
-    try {
-      muteReload = true;
+    await muted(async () => {
       for (let i = 0; i < list.length; i += 20) {   // 書き込み回数制限に配慮して小分けにする
         const chunk = list.slice(i, i + 20);
         const chunkRich = {};
@@ -1092,18 +1166,22 @@ async function importData(data, out) {
         if (!res.ok) { failure = res.error; break; }
         done += chunk.length;
       }
-    } finally { muteReload = false; }
+    });
     if (settingsTaken) await syncPush();         // 同期の設定が変わっていれば載せ直す
     ({ items, meta, rich } = await getAll());
     render();
     // 開いている設定ダイアログの欄を読み込んだ内容に合わせる（閉じたときに古い値で書き戻さないように）
     if (settingsTaken) openSettingsForm();
     else if (metaChanged) { renderCatEditor(); fillCatSelect($('sCat'), $('sCat').value); }
-    if (settingsTaken) chrome.runtime.sendMessage({ type: 'refresh' });
+    if (settingsTaken || revert) chrome.runtime.sendMessage({ type: 'refresh' });   // 予定が変わったのでバッジと通知も合わせる
     const skipNote = invalid ? `（URL が http:// / https:// でない ${invalid} 件は読み込みませんでした）` : '';
-    const dupNote = dup ? `（すでに保存してある ${dup} 件は読み込みませんでした）` : '';
+    const kept = dup - (revert ? back.length : 0);
+    const dupNote = !kept ? '' : !day ? `（すでに保存してある ${kept} 件は読み込みませんでした）`
+      : back.length && !revert ? `（いまある ${kept} 件はそのままです。うち ${back.length} 件は、${day} のあとに変わっています）`
+      : `（いまある ${kept} 件はそのままです）`;
     out.textContent = (failure
       ? `${done} 件まで読み込んだところで中断しました: ${failure}`
+      : revert ? `${add.length ? `無くなっていた ${add.length} 件を戻し、` : ''}変わっていた ${back.length} 件を ${day} の内容に戻しました。`
       : (done ? `${done} 件を読み込みました。` : (dup ? '新しく読み込む項目はありませんでした。' : '読み込める項目がありませんでした。')))
       + dupNote + skipNote + importNote + settingsNote;
   } catch (e) {
@@ -1216,7 +1294,7 @@ async function renderDriveBackups() {
       try {
         const got = await ask({ type: 'driveBackupGet', id: b.id });
         if (!got || !got.ok) { $('gdMsg').textContent = (got && got.message) || 'バックアップを読めませんでした。'; return; }
-        await importData(got.data, $('gdMsg'));
+        await importData(got.data, $('gdMsg'), b.day);
       } finally { btn.disabled = false; }
     };
     li.append(label, btn);
@@ -1317,7 +1395,8 @@ function bind() {
     // 学習中／未読に戻したのに期限が無い項目は復習に出てこないので、今すぐ復習対象にする
     else if (!(it.d > 0)) it.d = resume(it, meta, 0).d;
     await save([it]);
-    if (wasFocus) showFocus();                       // 集中復習中なら表示を更新
+    // 集中復習中なら表示を更新（ここで状態を変えたのは、ほかで答えたことに数えない）
+    if (wasFocus) { focusSeen.set(it.id, answerState(it)); showFocus(); }
   });
   $('eCancel').addEventListener('click', () => { editing = null; $('editDlg').close('cancel'); });
   $('eDel').addEventListener('click', async () => {
@@ -1440,8 +1519,7 @@ function bind() {
       : 'この端末に保存したページをすべて削除します（同期はオフなので、ほかの PC の項目と設定はそのまま残ります）。元に戻せません。よろしいですか？';
     if (!confirm(first)) return;
     if (!confirm('本当に削除しますか？ 先に「JSONで書き出し」をおすすめします。')) return;
-    try { muteReload = true; await wipeAll(); }
-    finally { muteReload = false; }
+    await muted(() => wipeAll());
     ({ items, meta, rich } = await getAll());
     selection.clear();
     render();
