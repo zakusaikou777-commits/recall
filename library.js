@@ -5,8 +5,8 @@ import {
   getAll, putItems, removeItems, restoreItems, replaceMeta, review, resume, isDue, usage,
   domainOf, faviconUrl, fmtDate, tagCounts, matches, normalizeTags, clip, wipeAll,
   thumbOf, youtubeId, fmtDuration, syncPush, isSavableUrl, csvCell, startOfToday, normalizeUrl,
-  planImport, planRevert, sanitizeSettings, syncMaxOf,
-  STATUS, STATUS_LABEL, PRESET_INTERVALS, CAT_COLORS, DEFAULT_STEPS, DEFAULT_META,
+  planImport, planRevert, sanitizeSettings, syncMaxOf, setMeta, isDefaultCats, knSkipAfter, dueForInterval,
+  STATUS, STATUS_LABEL, PRESET_INTERVALS, CAT_COLORS, DEFAULT_STEPS,
   newId, LIMITS
 } from './store.js';
 import { CHANGELOG, currentVersion, entryFor } from './changelog.js';
@@ -615,8 +615,23 @@ function openEdit(it) {
   fillIvSelect($('eIv'), it.iv || 0);
   $('eStatus').value = String(it.s);
   $('eDue').value = it.d ? toDateInput(it.d) : '';
+  dueTyped = false;
   checkEditUrl();
   $('editDlg').showModal();
+}
+
+let dueTyped = false;   // 次回の復習日を自分で入れたか（入れた日付は、間隔を変えても引き直さない）
+/**
+ * 間隔を変えたら、次回の復習日も引き直して見せる（ポップアップと同じ日付）。
+ * 引き直さないと、「毎日」に変えても次に出てくるのは元の予定（60日後など）のままになる。
+ */
+function redrawEditDue() {
+  if (!editing || dueTyped) return;
+  const s = Number($('eStatus').value), iv = Number($('eIv').value);
+  if (s !== STATUS.NEW && s !== STATUS.LEARNING) return;      // 完了・アーカイブは予定を持たない
+  const back = iv === (editing.iv || 0);                      // 元の間隔に戻したら、元の予定に戻す
+  const d = back ? editing.d : dueForInterval({ ...editing, s, iv }, meta);
+  $('eDue').value = d ? toDateInput(d) : '';
 }
 
 /**
@@ -833,11 +848,65 @@ async function dismissUpdateNotice() {
 
 /* ---------- 設定 ---------- */
 
-let skipSettingsSave = false;
+/** 設定の欄を meta.s の形で読む */
+function readSettingsForm() {
+  const steps = $('sSteps').value.split(/[,、\s]+/).map(Number).filter(n => Number.isFinite(n) && n > 0);
+  const cat = $('sCat').value;
+  return {
+    steps: steps.length ? steps.slice(0, 12) : DEFAULT_STEPS,
+    firstDelay: Math.max(0, Number($('sFirst').value) || 0),
+    againMode: $('sAgain').value,
+    notify: $('sNotify').checked,
+    badge: $('sBadge').checked,
+    knOn: $('sKnOn').checked,
+    knUrl: clip($('sKnUrl').value, 300).trim(),
+    knCat: KN_CATEGORIES.includes($('sKnCat').value) ? $('sKnCat').value : '調べる',
+    thumbs: $('sThumbs').checked,
+    embed: $('sEmbed').checked,
+    sync: $('sSync').checked,
+    syncMax: Math.min(500, syncMaxOf({ s: { syncMax: $('sSyncMax').value } })),   // 0 も有効な値
+    hour: Math.min(23, Math.max(0, Number($('sHour').value) || 0)),
+    defaultCat: meta.cats.some(c => c.id === cat) ? cat : meta.cats[0].id,
+    defaultInterval: Math.max(0, Number($('sIv').value) || 0)
+  };
+}
+
+let formBase = null;    // 欄を入れたときの値。閉じるときは、ここから変わった欄だけを保存する
+/**
+ * 触った欄だけを取り出す。全部を書くと、開いている間に届いた設定（Google ドライブにつないで戻した設定・
+ * ほかの PC での変更）を、開いたときの値で上書きしてしまう。
+ */
+function changedSettings() {
+  const cur = readSettingsForm(), out = {};
+  for (const [k, v] of Object.entries(cur)) if (!formBase || JSON.stringify(v) !== JSON.stringify(formBase[k])) out[k] = v;
+  return out;
+}
+/** 触った欄を保存する。only … その欄だけ（「今すぐ送る」の前など） */
+async function saveChangedSettings(only) {
+  const patch = changedSettings();
+  if (only) for (const k of Object.keys(patch)) if (!only.includes(k)) delete patch[k];
+  if (!Object.keys(patch).length) return true;
+  const res = await setMeta({ s: patch });
+  if (!res.ok) { alert(res.error || '設定の保存に失敗しました'); return false; }
+  meta = res.meta;
+  formBase = { ...formBase, ...patch };
+  return true;
+}
 
 function openSettings() { openSettingsForm(); $('setMsg').textContent = ''; $('setDlg').showModal(); }
 
 function openSettingsForm() {
+  fillSettingsFields();
+  renderKnQueue();
+  renderDrive();
+  $('gdMsg').textContent = '';
+  $('knSyncMsg').textContent = '';
+  renderKnSyncState();
+  $('gdBackupBox').open = false;
+}
+
+/** 設定の欄に、いまの設定を入れる */
+function fillSettingsFields() {
   $('sSteps').value = meta.s.steps.join(', ');
   $('sFirst').value = meta.s.firstDelay;
   $('sAgain').value = meta.s.againMode;
@@ -853,12 +922,6 @@ function openSettingsForm() {
   }
   $('sKnCat').value = KN_CATEGORIES.includes(meta.s.knCat) ? meta.s.knCat : '調べる';
   refreshKnPerm();
-  renderKnQueue();
-  renderDrive();
-  $('gdMsg').textContent = '';
-  $('knSyncMsg').textContent = '';
-  renderKnSyncState();
-  $('gdBackupBox').open = false;
   $('sThumbs').checked = meta.s.thumbs !== false;
   $('sEmbed').checked = meta.s.embed !== false;
   $('sSync').checked = meta.s.sync !== false;
@@ -873,6 +936,7 @@ function openSettingsForm() {
   fillCatSelect($('sCat'), meta.s.defaultCat);
   fillIvSelect($('sIv'), meta.s.defaultInterval);
   renderCatEditor();
+  formBase = readSettingsForm();
 }
 
 /** 気になり帳と最後に合わせたとき・まだ届いていない変更があるかを出す */
@@ -951,13 +1015,22 @@ function renderCatEditor() {
     const del = document.createElement('button'); del.type = 'button'; del.className = 'btn sm danger'; del.textContent = '削除';
     del.disabled = idx === 0;
     color.onchange = async () => { const x = curCat(); if (!x) return; x.color = color.value; await saveMeta(); };
-    name.onchange = async () => { const x = curCat(); if (!x) return; x.name = clip(name.value, 20) || x.name; await saveMeta(); renderCatEditor(); };
+    name.onchange = async () => {
+      const x = curCat(); if (!x) return;
+      const old = x.name;
+      x.name = clip(name.value, 20) || x.name;
+      // 気になり帳には元の名前のフォルダが残る。控えておかないと、元の名前のカテゴリが増えてしまう
+      if (cid !== 'c0') meta.knSkip = knSkipAfter(meta, [old]);
+      await saveMeta(); renderCatEditor();
+    };
     del.onclick = async () => {
       const x = curCat(); if (!x) return;
       const count = items.filter(i => i.c === cid).length;
-      if (!confirm(`「${x.name}」を削除します。${count}件は「${meta.cats[0].name}」に移動します。`)) return;
+      const kn = clipEnabled(meta) ? '\n（気になり帳のフォルダは残ります。Recall に戻ってくることはありません）' : '';
+      if (!confirm(`「${x.name}」を削除します。${count}件は「${meta.cats[0].name}」に移動します。${kn}`)) return;
       const moved = items.filter(i => i.c === cid).map(i => ({ ...i, c: meta.cats[0].id }));
       meta.cats = meta.cats.filter(y => y.id !== cid);
+      meta.knSkip = knSkipAfter(meta, [x.name]);      // 気になり帳に残ったフォルダから、カテゴリとして戻さない
       if (meta.s.defaultCat === cid) meta.s.defaultCat = meta.cats[0].id;
       // このカテゴリを覚えているサイトも忘れる（残すと即保存が消えたカテゴリに入れてしまう）
       for (const [d, c] of Object.entries(meta.dom || {})) if (c === cid) delete meta.dom[d];
@@ -981,6 +1054,7 @@ function renderCatEditor() {
 async function saveMeta() {
   const res = await muted(() => replaceMeta(meta));
   if (!res || !res.ok) { alert((res && res.error) || '設定の保存に失敗しました'); return false; }
+  meta = res.meta;
   return true;
 }
 
@@ -1031,8 +1105,7 @@ async function importData(data, out, day = '') {
     let metaChanged = false, settingsTaken = false;
     if (data.meta && Array.isArray(data.meta.cats)) {
       // まだ何も保存していない（＝既定のカテゴリのまま）なら、書き出し元の名前と色をそのまま使う
-      const untouched = items.length === 0 &&
-        JSON.stringify(meta.cats) === JSON.stringify(DEFAULT_META.cats);
+      const untouched = items.length === 0 && isDefaultCats(meta.cats);
       let skipped = 0;
       for (const c of data.meta.cats) {
         const id = String(c && c.id || '');
@@ -1047,6 +1120,7 @@ async function importData(data, out, day = '') {
           meta.cats.push({ id, name, color });
         }
       }
+      if (untouched && Array.isArray(data.meta.knSkip)) meta.knSkip = data.meta.knSkip;
       importNote = skipped ? `（カテゴリ ${skipped} 件は既存と重なったため取り込みませんでした）` : '';
       metaChanged = true;
     }
@@ -1177,6 +1251,7 @@ function driveResultText(res) {
   if (!res.ok) return res.message || '同期できませんでした。';
   if (res.skipped) return `変わったところはありませんでした（${res.total} 件）。`;
   const bits = [];
+  if (res.restored) bits.push('カテゴリと設定を戻し');
   if (res.put) bits.push(`ドライブから ${res.put} 件を取り込み`);
   if (res.dropped) bits.push(`${res.dropped} 件をほかの PC での削除に合わせて削除`);
   return `同期しました（${bits.length ? bits.join('・') + '・' : ''}全 ${res.total} 件）。`;
@@ -1185,6 +1260,8 @@ function driveResultText(res) {
 async function reloadAll() {
   ({ items, meta, rich } = await getAll());
   render();
+  // ドライブから戻った設定・カテゴリを、開いている欄にも出す（触りかけの欄があるときは、そのままにする）
+  if ($('setDlg').open && !Object.keys(changedSettings()).length) fillSettingsFields();
 }
 
 /** ドライブに残っている日ごとのバックアップを並べる */
@@ -1280,6 +1357,8 @@ function bind() {
 
   // 編集ダイアログ
   $('eUrl').addEventListener('input', checkEditUrl);
+  $('eIv').addEventListener('change', redrawEditDue);
+  $('eDue').addEventListener('input', () => { dueTyped = true; });
   $('editDlg').addEventListener('close', async () => {
     if ($('editDlg').returnValue !== 'save' || !editing) { editing = null; return; }
     const base = editing;                            // 開いたときの内容
@@ -1344,26 +1423,7 @@ function bind() {
   // 設定ダイアログ
   $('btnSettings').onclick = openSettings;
   $('setDlg').addEventListener('close', async () => {
-    if (skipSettingsSave) { skipSettingsSave = false; return; }   // 「すべて削除」直後は書き戻さない
-    const steps = $('sSteps').value.split(/[,、\s]+/).map(Number).filter(n => Number.isFinite(n) && n > 0);
-    meta.s.steps = steps.length ? steps.slice(0, 12) : DEFAULT_STEPS;
-    meta.s.firstDelay = Math.max(0, Number($('sFirst').value) || 0);
-    meta.s.againMode = $('sAgain').value;
-    meta.s.notify = $('sNotify').checked;
-    meta.s.badge = $('sBadge').checked;
-    meta.s.knOn = $('sKnOn').checked;
-    meta.s.knUrl = clip($('sKnUrl').value, 300).trim();
-    meta.s.knCat = KN_CATEGORIES.includes($('sKnCat').value) ? $('sKnCat').value : '調べる';
-    meta.s.thumbs = $('sThumbs').checked;
-    meta.s.embed = $('sEmbed').checked;
-    meta.s.sync = $('sSync').checked;
-    meta.s.syncMax = Math.min(500, syncMaxOf({ s: { syncMax: $('sSyncMax').value } }));   // 0 も有効な値
-    meta.s.hour = Number($('sHour').value);
-    const cat = $('sCat').value;
-    meta.s.defaultCat = meta.cats.some(c => c.id === cat) ? cat : meta.cats[0].id;
-    meta.s.defaultInterval = Math.max(0, Number($('sIv').value) || 0);
-    meta.s.hour = Math.min(23, Math.max(0, meta.s.hour || 0));
-    await saveMeta();
+    await saveChangedSettings();           // 触った欄だけ
     await syncPush();                      // 同期の設定を変えたら載せ直す
     chrome.runtime.sendMessage({ type: 'refresh' });
     ({ items, meta, rich } = await getAll());
@@ -1388,10 +1448,7 @@ function bind() {
     try {
       // 設定はダイアログを閉じたときにしか保存されないので、
       // 直したばかりのURLで送れるようにここで先に保存する
-      meta.s.knOn = $('sKnOn').checked;
-      meta.s.knUrl = clip($('sKnUrl').value, 300).trim();
-      meta.s.knCat = KN_CATEGORIES.includes($('sKnCat').value) ? $('sKnCat').value : '調べる';
-      await saveMeta();
+      await saveChangedSettings(['knOn', 'knUrl', 'knCat']);
       await new Promise(r => setTimeout(r, 300));   // 設定が行き渡るのを待つ
       const res = await new Promise(r => chrome.runtime.sendMessage({ type: 'clipFlush' }, x => r(chrome.runtime.lastError ? null : x)));
       if (!res) $('sKnMsg').textContent = '結果を受け取れませんでした。';
@@ -1466,10 +1523,7 @@ function bind() {
     ({ items, meta, rich } = await getAll());
     selection.clear();
     render();
-    openSettingsForm();                                  // 入力欄を初期値に戻す
-    skipSettingsSave = true;                             // 閉じたときに古い値で書き戻さない
-    // ただし削除後に何か設定を触ったら、その変更は保存する
-    $('setDlg').addEventListener('input', () => { skipSettingsSave = false; }, { once: true });
+    openSettingsForm();                                  // 入力欄を初期値に戻す（閉じるときは、このあと触った欄だけを保存する）
     $('setMsg').textContent = 'すべて削除しました。';
   };
 
@@ -1500,6 +1554,9 @@ function bind() {
   });
 
   // キーボード
+  let tabbed = false;                                             // いまのフォーカスは Tab で移したものか
+  document.addEventListener('pointerdown', () => { tabbed = false; }, true);
+  document.addEventListener('keydown', (e) => { if (e.key === 'Tab') tabbed = true; }, true);
   document.addEventListener('keydown', (e) => {
     if (e.isComposing || e.keyCode === 229) return;               // 日本語入力の変換中は無視
     if (e.ctrlKey || e.metaKey || e.altKey) return;               // Ctrl+R / Ctrl+A などを横取りしない
@@ -1513,6 +1570,11 @@ function bind() {
       if (e.key === 'Escape') return endFocus();
       if (e.key === '1') return focusAnswer('again');
       if (e.key === '2') return focusAnswer('later');
+      // Tab で選んだボタンは、Enter / Space でそのボタンを押す（「まだ」を選んで Enter で「覚えた」にならないように）。
+      // マウスで押したあとに残ったフォーカスは、これまでどおり無視する
+      const on = document.activeElement;
+      if (tabbed && on && $('focus').contains(on)
+        && ((on.tagName === 'BUTTON' && (e.key === 'Enter' || e.key === ' ')) || (on.tagName === 'A' && e.key === 'Enter'))) return;
       // Space も「覚えた」。既定の動作（フォーカスのあるボタンを押す）は止める。
       // 止めないと、直前にマウスで押した「削除」などが次のカードにもかかる
       if (e.key === '3' || e.key === 'Enter' || e.key === ' ') { e.preventDefault(); return focusAnswer('ok'); }

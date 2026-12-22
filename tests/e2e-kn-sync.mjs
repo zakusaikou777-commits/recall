@@ -125,10 +125,13 @@ const STUB_KN = `<!doctype html><html lang="ja"><head><meta charset="utf-8"><tit
     localStorage.setItem('kininari:data:v2', JSON.stringify({ memos: [], notebooks: cfg.folders.map((f, i) => ({ id: 'n' + i, name: f.name, color: f.color })) }));
     return;
   }
+  // 本物と同じく、フォルダは localStorage にも置く（合わせる前に、Recall がいまのフォルダを見る）
+  const keep = (folders) => localStorage.setItem('kininari:data:v2', JSON.stringify({ memos: [], notebooks: folders.map((f, i) => ({ id: 'n' + i, name: f.name, color: f.color })) }));
+  keep(cfg.folders);
   setTimeout(() => {
     window.__kininariRecall = {
       v: 1,
-      apply: (p) => fetch('/__stub/apply', { method: 'POST', body: JSON.stringify(p) }).then(r => r.json())
+      apply: (p) => fetch('/__stub/apply', { method: 'POST', body: JSON.stringify(p) }).then(r => r.json()).then(r => { if (r.folders) keep(r.folders); return r; })
     };
   }, cfg.apiDelay);
 })();
@@ -256,6 +259,23 @@ async function knAddFolder(name) {
   await pg.evaluate((name) => {
     const d = JSON.parse(localStorage.getItem('kininari:data:v2') || '{"memos":[],"notebooks":[]}');
     d.notebooks.push({ id: 'e2e' + Date.now().toString(36), name, color: '#C98A1B', parentId: null });
+    localStorage.setItem('kininari:data:v2', JSON.stringify(d));
+  }, name);
+  await pg.close();
+}
+/** 気になり帳でフォルダを消す（中のメモは「フォルダなし」へ） */
+async function knRemoveFolder(name) {
+  if (!REAL) {
+    stub.folders = stub.folders.filter(f => f.name !== name);
+    for (const m of stub.memos) if (m.folder === name) m.folder = '';
+    return;
+  }
+  const pg = await openKn('/hub-lazy.html');
+  await pg.evaluate((name) => {
+    const d = JSON.parse(localStorage.getItem('kininari:data:v2'));
+    const gone = d.notebooks.filter(f => f.name === name).map(f => f.id);
+    d.notebooks = d.notebooks.filter(f => !gone.includes(f.id));
+    for (const m of d.memos) if (gone.includes(m.notebookId)) m.notebookId = null;
     localStorage.setItem('kininari:data:v2', JSON.stringify(d));
   }, name);
   await pg.close();
@@ -417,6 +437,50 @@ ok('「技術」へ移る', await waitUntil(async () => {
   return f && (await knSnapshot(f)).memos[urlKey(U2)] === '技術';
 }, 10000));
 await lazy.close();
+await closeKnTabs();
+await sleep(800);
+
+section('回帰 1.11.1: 片方で消した・名前を変えたものを、もう片方から作り直さない');
+let kn2 = await openKn('/kininari.html');
+await sleep(REAL ? 4500 : 2500);
+const catRow = (i) => lib.locator('#catEditor .caterow').nth(i);
+const rowOf = async (name) => (await lib.locator('#catEditor input[type=text]').evaluateAll(els => els.map(e => e.value))).indexOf(name);
+await lib.goto(extUrl('library.html#all')); await lib.waitForTimeout(800);
+await lib.evaluate(() => { window.confirm = () => true; });
+await lib.click('#btnSettings'); await lib.waitForTimeout(600);
+t0 = await lastAt();
+await catRow(await rowOf('仕事')).locator('button').last().click();
+await lib.waitForTimeout(500);
+ok('「仕事」を消せる', !(await catNames()).includes('仕事'));
+ok('（気になり帳と合わせ終わる）', await waitSync(t0, 15000));
+await sleep(1500);
+ok('回帰: 消したカテゴリが気になり帳から戻ってこない', !(await catNames()).includes('仕事'));
+ok('気になり帳のフォルダは残る（中身を守る）', (await knSnapshot(kn2)).folders.includes('仕事'));
+t0 = await lastAt();
+const hobby = catRow(await rowOf('趣味')).locator('input[type=text]');
+await hobby.fill('ホビー'); await hobby.press('Tab');
+ok('（名前を変えて、合わせ終わる）', await waitSync(t0, 15000));
+await sleep(1500);
+const renamed = await catNames();
+ok('回帰: 名前を変えても、元の名前のカテゴリが増えない', renamed.includes('ホビー') && !renamed.includes('趣味'));
+await lib.locator('#setDlg button[value=close]').click(); await lib.waitForTimeout(800);
+await kn2.close();
+await sleep(500);
+await knRemoveFolder('あとで読む');
+kn2 = await openKn('/kininari.html');
+await sleep(REAL ? 4500 : 2500);
+ok('気になり帳で「あとで読む」を消した', !(await knSnapshot(kn2)).folders.includes('あとで読む'));
+t0 = await lastAt();
+await lib.click('#addCat'); await lib.fill('#newCatName', '仕事'); await lib.click('#newCatOk');
+ok('（同じ名前のカテゴリをまた足して、合わせ終わる）', await waitSync(t0, 15000));
+await sleep(1000);
+ok('回帰: 気になり帳で消したフォルダが Recall から作り直されない', !(await knSnapshot(kn2)).folders.includes('あとで読む'));
+ok('Recall のカテゴリは消えない', (await catNames()).includes('あとで読む'));
+eq('同じ名前を足し直したら、また1つだけある', (await catNames()).filter(n => n === '仕事').length, 1);
+t0 = await lastAt();
+await editCat('合わせるテスト1', 'あとで読む');
+ok('消したフォルダのカテゴリに項目を入れたら、またフォルダができて移る', await waitUntil(async () => (await knSnapshot(kn2)).memos[urlKey(U1)] === 'あとで読む', 15000));
+await kn2.close();
 await closeKnTabs();
 await sleep(800);
 

@@ -55,6 +55,8 @@ export const DEFAULT_META = {
     { id: 'c5', name: '趣味', color: '#ec4899' }
   ],
   dom: {},               // ドメイン -> 最後に使ったカテゴリ id
+  domSeq: [],            // dom のドメインを、使った順に並べたもの（末尾がいちばん新しい）
+  knSkip: [],            // Recall で消した・名前を変えたカテゴリの名前（気になり帳から足し直さない）
   s: {
     steps: DEFAULT_STEPS,
     notify: true,
@@ -330,6 +332,18 @@ export function review(item, result, meta = DEFAULT_META) {
   return it;
 }
 
+/**
+ * 復習の間隔を変えたときの、次回の予定。ポップアップと編集ダイアログで同じ日付になるように、ここで決める。
+ * 固定間隔ならその日数、自動ならいまの段の日数（まだ復習していなければ最初の復習までの日数）。
+ */
+export function dueForInterval(item, meta = DEFAULT_META) {
+  const set = meta.s || DEFAULT_META.s;
+  const steps = (set.steps && set.steps.length ? set.steps : DEFAULT_STEPS);
+  const iv = Math.max(0, Number(item.iv) || 0);
+  if (iv > 0) return dueAfterDays(iv, set.hour);
+  return dueAfterDays(item.s === STATUS.NEW ? (set.firstDelay ?? 1) : steps[clampBox(item.b, steps)], set.hour);
+}
+
 /** 完了・アーカイブから学習中へ戻す（期限を必ず入れ直す） */
 export function resume(item, meta = DEFAULT_META, days = 0) {
   const set = meta.s || DEFAULT_META.s;
@@ -377,33 +391,79 @@ export async function setMeta(patch) {
     const next = { ...cur, ...patch };
     if (patch.s) next.s = { ...cur.s, ...patch.s };
     if (patch.dom) {
-      // 使ったドメインは末尾へ付け直す（キーの順番＝最近使った順）。
-      // { ...cur.dom, ...patch.dom } だと最初に登録した位置のままになり、
-      // よく使うサイトほど先に刈り込まれてしまう
-      const dom = { ...cur.dom };
-      for (const [k, v] of Object.entries(patch.dom)) { delete dom[k]; dom[k] = v; }
-      next.dom = pruneDom(dom);
+      // 使ったドメインを、使った順の並び（domSeq）の末尾へ付け直す
+      const used = Object.keys(patch.dom);
+      next.dom = { ...cur.dom, ...patch.dom };
+      next.domSeq = [...domOrder(cur).filter(d => !used.includes(d)), ...used];
     }
-    await sync().set({ [META_KEY]: next });
-    return { ok: true, meta: next };
+    const meta = fitMeta(next);
+    await sync().set({ [META_KEY]: meta });
+    return { ok: true, meta };
   } catch (e) {
     return { ok: false, error: describeQuotaError(e), meta: null };
   }
 }
 
 export const DOM_MAX = 60;
+export const META_MAX_BYTES = 7900;      // meta は同期の1キー（8192 バイトまで）。余白を残す
 
 /**
- * ドメイン→カテゴリの記憶を上限まで刈り込む。
- * マージで書くため呼び出し側で消しても復活してしまうので、ここで面倒をみる。
- * meta は同期の1キー（8KBまで）なので、放っておくと設定が保存できなくなる。
+ * dom のドメインを、使った順（古い → 新しい）に並べる。
+ * chrome.storage はオブジェクトのキーを並べ替えて返すので、キーの順番は当てにできない。順番は配列（domSeq）で持つ。
+ * domSeq に無いもの（以前の版が書いた分）は、いちばん古い扱いにする。
  */
-export function pruneDom(dom) {
-  const keys = Object.keys(dom || {});
-  if (keys.length <= DOM_MAX) return dom || {};
-  const out = {};
-  for (const k of keys.slice(keys.length - DOM_MAX)) out[k] = dom[k];
+export function domOrder(meta) {
+  const dom = (meta && meta.dom) || {};
+  const seq = [];
+  for (const d of (Array.isArray(meta && meta.domSeq) ? meta.domSeq : [])) {
+    if (Object.hasOwn(dom, d) && !seq.includes(d)) seq.push(d);
+  }
+  return [...Object.keys(dom).filter(d => !seq.includes(d)), ...seq];
+}
+
+/**
+ * meta を書ける形にそろえる。ドメイン→カテゴリの記憶は上限（件数と、meta 全体の大きさ）まで古い順に忘れる。
+ * meta は同期の1キー（8KBまで）なので、放っておくと設定もカテゴリも保存できなくなる。
+ */
+export function fitMeta(meta) {
+  const seq = domOrder(meta);
+  const make = () => ({ ...meta, dom: Object.fromEntries(seq.map(d => [d, meta.dom[d]])), domSeq: [...seq], knSkip: knSkipAfter(meta) });
+  if (seq.length > DOM_MAX) seq.splice(0, seq.length - DOM_MAX);
+  let out = make();
+  while (seq.length && byteSize(META_KEY) + byteSize(JSON.stringify(out)) > META_MAX_BYTES) {
+    seq.splice(0, 5);
+    out = make();
+  }
   return out;
+}
+
+/** カテゴリの一覧を比べるための文字列。chrome.storage はキーの順番を変えて返すので、そのまま JSON にして比べない */
+export function catsKey(cats) {
+  return JSON.stringify((Array.isArray(cats) ? cats : []).map(c => [c && c.id, c && c.name, c && c.color]));
+}
+
+/** 既定のカテゴリのまま（まだ触っていない）か */
+export function isDefaultCats(cats) {
+  return catsKey(cats) === catsKey(DEFAULT_META.cats);
+}
+
+export const KN_SKIP_MAX = 30;
+
+/**
+ * 「気になり帳から足し直さない名前」の控えを作る。retired … いま消した・名前を変えたカテゴリの元の名前。
+ * 気になり帳にはその名前のフォルダが残っているので、控えないと、合わせたときにカテゴリとして戻ってきてしまう。
+ * いまあるカテゴリと同じ名前は控えから外す（同じ名前でまた足せば、元どおり合わせられる）。
+ */
+export function knSkipAfter(meta, retired = []) {
+  const key = (n) => String(n || '').trim().toLowerCase();
+  const live = new Set(((meta && meta.cats) || []).map(c => key(c && c.name)));
+  const out = [];
+  for (const n of [...((meta && Array.isArray(meta.knSkip)) ? meta.knSkip : []), ...retired].map(key)) {
+    if (!n || live.has(n)) continue;
+    if (out.includes(n)) out.splice(out.indexOf(n), 1);
+    out.push(n);
+  }
+  return out.slice(-KN_SKIP_MAX);
 }
 
 /**
@@ -419,8 +479,9 @@ export function pickCat(meta, ...candidates) {
 /** meta 全体を丸ごと置き換える（設定ダイアログのように全体を編集した場合のみ） */
 export async function replaceMeta(meta) {
   try {
-    await sync().set({ [META_KEY]: meta });
-    return { ok: true, meta };
+    const next = fitMeta(meta);
+    await sync().set({ [META_KEY]: next });
+    return { ok: true, meta: next };
   } catch (e) {
     return { ok: false, error: describeQuotaError(e), meta: null };
   }
@@ -572,6 +633,21 @@ async function writeTombs(ss, tombs, keep, gone = [], ids = []) {
   const changed = {};
   for (const [k, v] of Object.entries(keys)) if (JSON.stringify(ss[k]) !== JSON.stringify(v)) changed[k] = v;
   if (Object.keys(changed).length) await sync().set(changed);
+}
+
+const RICH_KEYS = ['th', 'si', 'au', 'du'];
+/** 付随情報を比べる・載せるための決まった形（知っている欄だけ・画像は http/https だけ） */
+export function normRich(v) {
+  const o = {};
+  if (!v || typeof v !== 'object') return o;
+  for (const k of RICH_KEYS) if (typeof v[k] === 'string' && v[k]) o[k] = clip(v[k], 400);
+  if (o.th && !/^https?:\/\//i.test(o.th)) delete o.th;
+  return o;
+}
+/** 付随情報が同じか（キーの順番は問わない） */
+export function sameRich(a, b) {
+  const x = normRich(a), y = normRich(b);
+  return RICH_KEYS.every(k => (x[k] || '') === (y[k] || ''));
 }
 
 /** 項目の「最後に触った時刻」。旧バージョンの項目には up が無いので保存時刻で代用する */
@@ -831,7 +907,9 @@ export async function restoreItems(list, richMap) {
  * 書く直前の端末の内容と突き合わせ、届いた方が新しいものだけを書く（同期の最中の編集を巻き戻さない）。
  * 削除の記録は届いた時刻のまま端末に足し、Chrome の同期にも伝える（消したあとで「元に戻す」した分を、
  * 古い削除で消し直さないよう、時刻を「今」にしない）。
- * @param {{items?: object[], rich?: object, tombs?: object, wipe?: number}} inc
+ * サムネイルなどの付随情報は時刻を持たないので、項目の更新時刻（stamps）で新しい方を決める
+ * （端末に無いときだけ足すのでは、ほかの PC で新しくなったサムネイルがいつまでも届かない）。
+ * @param {{items?: object[], rich?: object, stamps?: object, tombs?: object, wipe?: number}} inc
  * @returns {Promise<{ok: boolean, put: number, dropped: number, error?: string}>}
  */
 export async function applyRemote(inc) {
@@ -854,6 +932,8 @@ export async function applyRemote(inc) {
       const cur = new Map();
       for (const [k, v] of Object.entries(ls)) if (k.startsWith(LOCAL_PREFIX) && v && v.u) cur.set(String(v.id), v);
       const richIn = (inc && inc.rich && typeof inc.rich === 'object') ? inc.rich : {};
+      const stamps = (inc && inc.stamps && typeof inc.stamps === 'object') ? inc.stamps : {};
+      const mine = new Map([...cur].map(([id, v]) => [id, stampOf(v)]));   // 取り込む前の端末の更新時刻
       const out = {};
       for (const it of (inc && inc.items) || []) {
         if (!it || it.id == null || !isSavableUrl(it.u)) continue;
@@ -865,9 +945,11 @@ export async function applyRemote(inc) {
         cur.set(id, it);
         put++;
       }
-      // サムネイルなどは、端末に無いものだけ足す（時刻を持たないので上書きしない）
       for (const [id, r] of Object.entries(richIn)) {
-        if (r && typeof r === 'object' && cur.has(id) && !ls[RICH_PREFIX + id]) out[RICH_PREFIX + id] = r;
+        if (!r || typeof r !== 'object' || !cur.has(id)) continue;
+        const had = ls[RICH_PREFIX + id];
+        const newer = Object.hasOwn(stamps, id) && Number(stamps[id]) >= (mine.get(id) || 0);
+        if (!had || (newer && !sameRich(had, r))) out[RICH_PREFIX + id] = r;
       }
       const drop = [];
       for (const [id, v] of cur) if (isDeleted(id, stampOf(v), tombAt, wipe)) drop.push(id);
@@ -933,6 +1015,71 @@ export async function wipeAll() {
   // 次につないだときに全部戻ってくる。ドライブの日ごとのバックアップは残るので、そこから戻せる）
   if (syncOn && driveOn) await setMeta({ s: { driveOn: true } });
   return { ok: true, scope: syncOn ? 'all' : 'local' };
+}
+
+/* ---------- 同じページを1件にまとめる ---------- */
+
+/**
+ * 同じページの項目（2件以上）を1件にまとめる（純粋な関数）。
+ * 2台の PC で同じページを別々に保存すると、同期したときに2件になる。どの PC でまとめても同じ結果になるよう、
+ * 残す id は「先に保存した方」に決めておく（PC ごとに違う方を残すと、互いに消し合ってしまう）。
+ *   タイトル・カテゴリなど … 最後に触った方 / メモ・タグ … 両方 / 復習の進み具合 … 回数の多い方 / お気に入り … どちらか
+ * @returns {{item: object, gone: string[]}}
+ */
+export function mergeSamePage(list) {
+  const byIdAsc = (a, b) => (String(a.id) < String(b.id) ? -1 : 1);
+  const keep = [...list].sort((a, b) => (a.cr || 0) - (b.cr || 0) || byIdAsc(a, b))[0];
+  const recent = [...list].sort((a, b) => stampOf(b) - stampOf(a) || byIdAsc(a, b));
+  const studied = [...recent].sort((a, b) => (b.rv || 0) - (a.rv || 0) || (b.b || 0) - (a.b || 0))[0];
+  const sent = recent.filter(i => i.kn > 0).sort((a, b) => (b.knc || 0) - (a.knc || 0) || b.kn - a.kn)[0];
+  const notes = [];
+  for (const i of recent) {
+    const n = String(i.n || '').trim();
+    if (n && !notes.some(x => x.includes(n))) notes.push(n);
+  }
+  const item = {
+    ...recent[0], id: keep.id, cr: keep.cr,
+    u: (sent || keep).u,                 // 気になり帳のメモは送ったときの URL で見分けるので、送った方の URL を残す
+    n: clip(notes.join('\n\n'), LIMITS.note),
+    g: normalizeTags(recent.flatMap(i => i.g || [])),
+    f: list.some(i => i.f) ? 1 : 0,
+    s: studied.s, b: studied.b, d: studied.d, rv: studied.rv, iv: studied.iv
+  };
+  delete item.knk;
+  item.kn = sent ? sent.kn : 0;
+  item.knc = sent ? (sent.knc || 0) : 0;
+  if (sent && sent.knk) item.knk = sent.knk;
+  return { item, gone: list.filter(i => i.id !== keep.id).map(i => i.id) };
+}
+
+/**
+ * いま増えた項目（ids）と同じページの項目がほかにあれば、1件にまとめて保存する。
+ * 前からあった重複には触らない（増えた項目が関わるものだけ）。
+ * まとめた項目を保存してから、もう片方を消す（途中で止まっても失われない）。
+ * @returns {Promise<Array<{keep: object, gone: string[]}>>}
+ */
+export async function dedupePages(ids) {
+  const fresh = new Set((ids || []).map(String));
+  if (!fresh.size) return [];
+  const { items, rich } = await getAll();
+  const pages = new Map();
+  for (const it of items) {
+    const k = normalizeUrl(it.u);
+    if (pages.has(k)) pages.get(k).push(it); else pages.set(k, [it]);
+  }
+  const merged = [], richMap = {};
+  for (const list of pages.values()) {
+    if (list.length < 2 || !list.some(i => fresh.has(String(i.id)))) continue;
+    const { item, gone } = mergeSamePage(list);
+    merged.push({ keep: item, gone });
+    const r = [...list].sort((a, b) => stampOf(b) - stampOf(a)).map(i => rich[i.id]).find(Boolean);
+    if (r) richMap[item.id] = r;
+  }
+  if (!merged.length) return [];
+  const res = await putItems(merged.map(m => m.keep), richMap);
+  if (!res.ok) return [];
+  await removeItems(merged.flatMap(m => m.gone));
+  return merged;
 }
 
 /* ---------- 読み込み（バックアップの復元） ---------- */
@@ -1019,7 +1166,9 @@ export function sanitizeSettings(raw, cur, opts = {}) {
     const steps = raw.steps.map(Number).filter(n => Number.isFinite(n) && n > 0).map(n => Math.min(3650, Math.round(n))).slice(0, 12);
     if (steps.length) take('steps', steps);
   }
-  for (const k of ['notify', 'badge', 'sync', 'thumbs', 'embed', 'knOn', 'driveOn']) {
+  // driveOn（Google ドライブとのつながり）は取り込まない。つなぐ・やめるはボタンで行うもので、
+  // つなぐ前に書き出したバックアップを戻しただけで、同期が黙って止まってしまうため
+  for (const k of ['notify', 'badge', 'sync', 'thumbs', 'embed', 'knOn']) {
     if (typeof raw[k] === 'boolean') take(k, raw[k]);
   }
   take('hour', num(raw.hour, 0, 23));

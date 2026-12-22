@@ -13,13 +13,15 @@
    ============================================================ */
 import {
   getAll, getMeta, setMeta, applyRemote, makeItem, isSavableUrl, stampOf, isDeleted,
-  readTombs, readLocalTombs, sanitizeSettings, clip, DEFAULT_META, DEL_KEEP_DAYS, WIPE_KEY, LOCAL_TOMBS_KEY
+  readTombs, readLocalTombs, sanitizeSettings, clip, normRich, isDefaultCats, knSkipAfter,
+  DEFAULT_META, DEL_KEEP_DAYS, WIPE_KEY, LOCAL_TOMBS_KEY
 } from './store.js';
 import { KN_CATEGORIES } from './kininari.js';
 
 export const DRIVE_FILE = 'recall-sync.json';
 export const BACKUP_PREFIX = 'recall-backup-';
 export const BACKUP_KEEP = 7;
+export const BROKEN_PREFIX = 'recall-broken-';   // 読めなかった同期ファイルをよけておく名前
 export const DRIVE_STATE_KEY = 'rcDrive';     // local: 最後に同期したときの控え（ファイルID・版・中身の指紋・結果）
 export const DRIVE_ALARM = 'recall-drive';    // 変更のあと少し待ってから同期する
 export const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.appdata';
@@ -36,6 +38,7 @@ export const DRIVE_MESSAGE = {
   offline: 'ネットにつながっていないようです。つながったら自動で同期します。',
   api: 'Google Cloud で「Google Drive API」が有効になっていません。',
   busy: 'Google ドライブが混み合っています。少し待ってから自動でやり直します。',
+  corrupt: 'ドライブの同期ファイルを読めませんでした。この PC は空なので、上書きしないように止めています。下の「ドライブのバックアップから戻す」で日付を選ぶと、そこから続けられます。',
   off: 'Google ドライブ同期はオフです。',
   failed: 'Google ドライブと同期できませんでした。'
 };
@@ -45,11 +48,12 @@ export const DRIVE_MESSAGE = {
 const byId = (a, b) => (String(a.id) < String(b.id) ? -1 : String(a.id) > String(b.id) ? 1 : 0);
 
 /**
- * 端末の内容をドライブに置く形にする。並び順をそろえるので、同じ中身なら同じ文字列になる。
+ * 端末の内容をドライブに置く形にする。
  * ドメインごとのカテゴリの記憶（閲覧したサイトの一覧）は載せない。
+ * http/https でない項目も載せない（読む側が捨てるので、載せると「中身が違う」と判断し続けてしまう）。
  */
 export function buildSnapshot({ items, rich, tombs, wipe, meta }, now = Date.now()) {
-  const list = [...(items || [])].sort(byId);
+  const list = (items || []).filter(i => isSavableUrl(i.u)).sort(byId);
   const r = {};
   for (const it of list) if (rich && rich[it.id]) r[it.id] = rich[it.id];
   const t = {};
@@ -57,27 +61,13 @@ export function buildSnapshot({ items, rich, tombs, wipe, meta }, now = Date.now
   return {
     app: 'recall', kind: 'drive-sync', v: 1, savedAt: now,
     items: list, rich: r, tombs: t, wipe: Number(wipe) || 0,
-    meta: { cats: (meta && meta.cats) || [], s: (meta && meta.s) || {} }
+    meta: { cats: (meta && meta.cats) || [], s: (meta && meta.s) || {}, knSkip: (meta && meta.knSkip) || [] }
   };
 }
 
-/**
- * 中身の指紋。保存した時刻（savedAt）と設定（meta.s）は含めない。
- * 設定まで比べると、設定の違う PC 同士が同期のたびに互いを書き換え合ってしまう
- * （設定は項目が変わったときに一緒に載るので、入れ直した PC の復元には足りる）。
- */
-export function fingerprint(snap) {
-  if (!snap) return '';
-  const parts = [
-    (snap.items || []).map(i => `${i.id}:${stampOf(i)}`).join(','),
-    JSON.stringify(snap.rich || {}),
-    JSON.stringify(snap.tombs || {}),
-    String(Number(snap.wipe) || 0),
-    JSON.stringify((snap.meta && snap.meta.cats) || [])
-  ];
-  // FNV-1a（32bit）を2本。比べるだけなので暗号的な強さは要らない
+/** 短い要約（FNV-1a を2本と長さ）。比べるだけなので暗号的な強さは要らない */
+function digest(str) {
   let h1 = 0x811c9dc5, h2 = 0x01000193;
-  const str = parts.join('|');
   for (let i = 0; i < str.length; i++) {
     const c = str.charCodeAt(i);
     h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
@@ -86,8 +76,50 @@ export function fingerprint(snap) {
   return `${str.length.toString(36)}-${h1.toString(36)}-${h2.toString(36)}`;
 }
 
+/**
+ * 項目・付随情報・削除の記録の指紋。同じ中身なら、どの PC で作っても同じ値になる。
+ * chrome.storage はオブジェクトのキーを並べ替えて返すので、オブジェクトをそのまま JSON にすると、
+ * 同じ中身でもドライブから読んだものと一致しない（2台の PC が同期のたびに全件を送り直し続けてしまう）。
+ * 必ず決まった順番の配列に直してから比べる。
+ */
+export function contentPrint(snap) {
+  if (!snap) return '';
+  const rich = snap.rich || {};
+  return digest(JSON.stringify([
+    [...(snap.items || [])].sort(byId).map(i => [String(i.id), stampOf(i)]),
+    Object.keys(rich).sort().map(id => { const r = normRich(rich[id]); return [id, r.th || '', r.si || '', r.au || '', r.du || '']; })
+      .filter(r => r.slice(1).some(Boolean)),
+    Object.keys(snap.tombs || {}).sort().map(id => [id, Number(snap.tombs[id]) || 0]),
+    Number(snap.wipe) || 0
+  ]));
+}
+
+/** カテゴリの指紋 */
+export function catsPrint(cats) {
+  return digest(JSON.stringify(normCats(cats).map(c => [c.id, c.name, c.color])));
+}
+
+/**
+ * 中身の指紋（前に同期したときから、この PC で変わったところがあるかを見る）。
+ * 保存した時刻（savedAt）と設定（meta.s）は含めない。設定は項目が変わったときに一緒に載るので、
+ * 入れ直した PC の復元には足りる。
+ */
+export function fingerprint(snap) {
+  return snap ? contentPrint(snap) + '/' + catsPrint(snap.meta && snap.meta.cats) : '';
+}
+
 const CAT_ID = /^[A-Za-z0-9_-]{1,32}$/;
 const HEX = /^#[0-9a-fA-F]{3,8}$/;
+
+/** カテゴリの一覧を確かめて決まった形にそろえる */
+function normCats(list) {
+  const cats = [];
+  for (const c of Array.isArray(list) ? list : []) {
+    if (!c || !CAT_ID.test(String(c.id || '')) || cats.some(x => x.id === c.id)) continue;
+    cats.push({ id: c.id, name: clip(c.name || 'カテゴリ', 20), color: HEX.test(String(c.color || '')) ? c.color : '#94a3b8' });
+  }
+  return cats;
+}
 
 /**
  * ドライブから読んだファイルを確かめて取り込める形にする。Recall のファイルでなければ null。
@@ -109,10 +141,8 @@ export function parseSnapshot(raw, meta = DEFAULT_META) {
   const rich = {};
   if (raw.rich && typeof raw.rich === 'object') {
     for (const [id, v] of Object.entries(raw.rich)) {
-      if (!seen.has(id) || !v || typeof v !== 'object') continue;
-      const o = {};
-      for (const k of ['th', 'si', 'au', 'du']) if (typeof v[k] === 'string' && v[k]) o[k] = clip(v[k], 400);
-      if (o.th && !/^https?:\/\//i.test(o.th)) delete o.th;
+      if (!seen.has(id)) continue;
+      const o = normRich(v);
       if (Object.keys(o).length) rich[id] = o;
     }
   }
@@ -120,22 +150,20 @@ export function parseSnapshot(raw, meta = DEFAULT_META) {
   if (raw.tombs && typeof raw.tombs === 'object') {
     for (const [id, t] of Object.entries(raw.tombs)) { const n = Number(t); if (n > 0) tombs[id] = n; }
   }
-  const cats = [];
   const m = raw.meta && typeof raw.meta === 'object' ? raw.meta : {};
-  for (const c of Array.isArray(m.cats) ? m.cats : []) {
-    if (!c || !CAT_ID.test(String(c.id || '')) || cats.some(x => x.id === c.id)) continue;
-    cats.push({ id: c.id, name: clip(c.name || 'カテゴリ', 20), color: HEX.test(String(c.color || '')) ? c.color : '#94a3b8' });
-  }
+  const cats = normCats(m.cats);
   return {
     items, rich, tombs,
     wipe: Math.max(0, Number(raw.wipe) || 0),
-    meta: { cats, s: (m.s && typeof m.s === 'object') ? m.s : {} }
+    meta: { cats, s: (m.s && typeof m.s === 'object') ? m.s : {}, knSkip: knSkipAfter({ cats, knSkip: m.knSkip }) }
   };
 }
 
 /**
  * 端末とドライブの内容を合わせる（純粋な関数）。
  * 同じ項目は更新時刻の新しい方、削除の記録と「すべて削除」の時刻は両方を足し合わせる。
+ * サムネイルなどの付随情報は、項目の新しい方に付いているものを使う。更新時刻が同じならドライブの方にそろえる
+ * （端末の方を優先すると、違うものを持つ2台がいつまでも互いを書き換え合う）。
  * @returns {{items: object[], rich: object, tombs: object, wipe: number, put: object[]}}
  *   put … ドライブの方が新しく、端末に書く項目
  */
@@ -164,7 +192,14 @@ export function mergeSync(local, remote, now = Date.now()) {
   const items = [...all.values()].filter(alive);
   const rich = {};
   const lr = (local && local.rich) || {}, rr = (remote && remote.rich) || {};
-  for (const it of items) { const r = lr[it.id] || rr[it.id]; if (r) rich[it.id] = r; }
+  const mine = new Map(((local && local.items) || []).map(i => [String(i.id), stampOf(i)]));
+  const theirs = new Map(((remote && remote.items) || []).map(i => [String(i.id), stampOf(i)]));
+  for (const it of items) {
+    const id = String(it.id);
+    const remoteFirst = theirs.has(id) && theirs.get(id) >= (mine.get(id) || 0);
+    const r = remoteFirst ? (rr[id] || lr[id]) : (lr[id] || rr[id]);
+    if (r) rich[id] = r;
+  }
   return { items, rich, tombs, wipe, put: put.filter(alive) };
 }
 
@@ -262,8 +297,7 @@ function makeApi(interactive) {
   };
   const download = async (id) => {
     const res = await call(`${API}/files/${encodeURIComponent(id)}?alt=media`);
-    const text = await res.text();
-    try { return JSON.parse(text); } catch { return null; }   // 空・壊れたファイルは「無かった」ことにする
+    return res.text();
   };
   const update = async (id, data) => {
     const res = await call(`${UPLOAD}/files/${encodeURIComponent(id)}?uploadType=media&fields=id,version`, {
@@ -283,10 +317,17 @@ function makeApi(interactive) {
     const f = await res.json();
     return update(f.id, data);
   };
+  const rename = async (id, name) => {
+    await call(`${API}/files/${encodeURIComponent(id)}?fields=id`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name })
+    });
+  };
   const remove = async (id) => {
     await call(`${API}/files/${encodeURIComponent(id)}`, { method: 'DELETE' });
   };
-  return { list, download, update, create, remove };
+  return { list, download, update, create, rename, remove };
 }
 
 /* ---------- 端末の控え ---------- */
@@ -308,7 +349,13 @@ async function readLocal(now) {
   return { items, rich, tombs, wipe: Number(ss[WIPE_KEY]) || 0, meta };
 }
 
-const sameCats = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+/** ファイルの中身を読む。空なら 'empty'（作っただけでまだ書いていない）、読めない形なら 'broken' */
+function readSnapshot(text, meta) {
+  if (!String(text || '').trim()) return 'empty';
+  let raw = null;
+  try { raw = JSON.parse(text); } catch { return 'broken'; }
+  return parseSnapshot(raw, meta) || 'broken';
+}
 
 /* ---------- 同期 ---------- */
 
@@ -319,7 +366,7 @@ let running = null;
  * opts.interactive … 「つなぐ」を押したとき。Google の許可画面を出してよい
  * opts.force       … 前回から何も変わっていなくてもダウンロードして確かめる
  * opts.now         … テスト用の現在時刻
- * @returns {Promise<{ok: boolean, reason?: string, message?: string, skipped?: boolean, put?: number, dropped?: number, total?: number}>}
+ * @returns {Promise<{ok: boolean, reason?: string, message?: string, skipped?: boolean, put?: number, dropped?: number, restored?: boolean, total?: number}>}
  */
 export async function syncDrive(opts = {}) {
   if (running) {
@@ -344,30 +391,42 @@ async function runSync({ interactive = false, force = false, now: nowOpt } = {})
 
     const api = makeApi(interactive);
     const files = await api.list(`name = '${DRIVE_FILE}' and trashed = false`);
-    const primary = files[0] || null;
-    const localFp = fingerprint(buildSnapshot(first, now));
-    if (!force && primary && files.length === 1 && state.fileId === primary.id
-      && state.version === String(primary.version) && state.fp === localFp) {
+    const before = buildSnapshot(first, now);
+    if (!force && files.length === 1 && state.fileId === files[0].id
+      && state.version === String(files[0].version) && state.fp === fingerprint(before)) {
       await setDriveState({ ...state, checkedAt: now, err: '', errMsg: '' });
-      return { ok: true, skipped: true, total: first.items.length };
+      return { ok: true, skipped: true, total: before.items.length };
     }
 
     // ドライブ側を読む（同じ名前のファイルが2つ以上あれば、ぜんぶ足し合わせて1つにまとめる）
     let remote = null;
+    const usable = [], broken = [];
     for (const f of files) {
-      const snap = parseSnapshot(await api.download(f.id), first.meta);
-      if (!snap) continue;
+      const snap = readSnapshot(await api.download(f.id), first.meta);
+      if (snap === 'broken') { broken.push(f); continue; }
+      usable.push(f);
+      if (snap === 'empty') continue;
       if (!remote) { remote = snap; continue; }
       const m = mergeSync(remote, snap, now);
-      remote = { ...m, meta: { cats: [...remote.meta.cats, ...snap.meta.cats.filter(c => !remote.meta.cats.some(x => x.id === c.id))], s: remote.meta.s } };
+      remote = { ...m, meta: { ...remote.meta, cats: [...remote.meta.cats, ...snap.meta.cats.filter(c => !remote.meta.cats.some(x => x.id === c.id))] } };
     }
+    if (broken.length) {
+      // 読めないファイルを「無かった」ことにして書くと、空の PC がドライブの全件を 0 件で上書きしてしまう。
+      // この PC も空なら止める。中身があるなら、読めないファイルは名前を変えてよけておき（消さない）、新しく作る
+      if (!remote && !before.items.length) throw driveError('corrupt');
+      for (const f of broken) await api.rename(f.id, `${BROKEN_PREFIX}${backupName(now).slice(BACKUP_PREFIX.length)}`);
+    }
+    const primary = usable[0] || null;
 
-    let put = 0, dropped = 0;
+    let put = 0, dropped = 0, restored = false;
     if (remote) {
-      // 「すべて削除」したあとも同じ見た目になるが、そのときは設定を戻さない（消したものが戻ってしまう）
-      const fresh = first.items.length === 0 && sameCats(first.meta.cats, DEFAULT_META.cats) && !(first.wipe > 0);
+      // 入れ直したばかりの端末か。「すべて削除」したあとも同じ見た目になるが、
+      // そのときは設定を戻さない（消したものが戻ってしまう）。一度でも同期した端末も戻さない
+      // （0件のまま設定を変えて「今すぐ同期」を押すと、変えた設定が前のものに戻ってしまう）
+      const fresh = !state.at && first.items.length === 0 && isDefaultCats(first.meta.cats) && !(first.wipe > 0);
       const m = mergeSync(first, remote, now);
-      const res = await applyRemote({ items: m.put, rich: remote.rich, tombs: m.tombs, wipe: m.wipe });
+      const stamps = Object.fromEntries(remote.items.map(i => [String(i.id), stampOf(i)]));
+      const res = await applyRemote({ items: m.put, rich: remote.rich, stamps, tombs: m.tombs, wipe: m.wipe });
       if (!res.ok) throw driveError('failed', res.error);
       put = res.put; dropped = res.dropped;
       // カテゴリ: 入れ直したばかりの端末なら、ドライブの定義と設定をそのまま使う（＝復元）。
@@ -375,7 +434,8 @@ async function runSync({ interactive = false, force = false, now: nowOpt } = {})
       const cur = await getMeta();
       if (fresh && remote.meta.cats.length) {
         const { s } = sanitizeSettings(remote.meta.s, cur.s, { cats: remote.meta.cats, knCats: KN_CATEGORIES });
-        await setMeta({ cats: remote.meta.cats, s: { ...s, driveOn: true } });
+        const w = await setMeta({ cats: remote.meta.cats, s: { ...s, driveOn: true }, knSkip: remote.meta.knSkip });
+        restored = w.ok;
       } else {
         const add = missingCats(m.items, cur.cats, remote.meta.cats);
         if (add.length) await setMeta({ cats: [...cur.cats, ...add] });
@@ -386,17 +446,21 @@ async function runSync({ interactive = false, force = false, now: nowOpt } = {})
     const after = await readLocal(now);
     const snap = buildSnapshot(after, now);
     const fp = fingerprint(snap);
+    const catsFp = catsPrint(snap.meta.cats);
+    // カテゴリは「この PC で変えたとき」だけ送る。ドライブと違うというだけで送ると、
+    // 違うカテゴリを持つ2台（Chrome の同期を使っていないなど）が互いを書き換え合い続ける
+    const catsMoved = state.catsFp ? state.catsFp !== catsFp : !remote || catsPrint(remote.meta.cats) !== catsFp;
     let fileId = primary ? primary.id : '';
     let version = primary ? String(primary.version) : '';
     let uploaded = false;
     if (!primary) {
       const f = await api.create(DRIVE_FILE, snap);
       fileId = f.id; version = String(f.version); uploaded = true;
-    } else if (files.length > 1 || !remote || fp !== fingerprint(remote)) {
+    } else if (usable.length > 1 || !remote || catsMoved || contentPrint(snap) !== contentPrint(remote)) {
       const f = await api.update(primary.id, snap);
       version = String(f.version); uploaded = true;
     }
-    for (const f of files.slice(1)) { try { await api.remove(f.id); } catch { /* 次の同期でまた片付ける */ } }
+    for (const f of usable.slice(1)) { try { await api.remove(f.id); } catch { /* 次の同期でまた片付ける */ } }
 
     // 1日1回のバックアップ（空のときは残さない。空で上書きしていくと、7日後には戻せる日が無くなる）
     let backupDay = state.backupDay || '';
@@ -412,8 +476,8 @@ async function runSync({ interactive = false, force = false, now: nowOpt } = {})
       } catch { /* バックアップに失敗しても同期は済んでいる */ }
     }
 
-    await setDriveState({ fileId, version, fp, at: now, checkedAt: now, err: '', errMsg: '', total: snap.items.length, backupDay });
-    return { ok: true, put, dropped, uploaded, total: snap.items.length };
+    await setDriveState({ fileId, version, fp, catsFp, at: now, checkedAt: now, err: '', errMsg: '', total: snap.items.length, backupDay });
+    return { ok: true, put, dropped, uploaded, restored, total: snap.items.length };
   } catch (e) {
     const err = classifyError(e);
     await setDriveState({ ...state, err: err.code, errMsg: err.detail ? `${err.message}（${clip(err.detail, 160)}）` : err.message, errAt: now });
@@ -437,7 +501,8 @@ export function driveAlertFor(result, lastAlertAt, now = Date.now()) {
     auth: 'Google の許可が切れました。ここを押して「つなぎ直す」を押してください。',
     signin: 'Chrome に Google アカウントでログインしてから、つなぎ直してください。',
     clientid: 'Google Cloud のクライアントの設定を確かめてください（ここを押すと理由を見られます）。',
-    api: 'Google Cloud で Google Drive API が有効になっていません（ここを押すと理由を見られます）。'
+    api: 'Google Cloud で Google Drive API が有効になっていません（ここを押すと理由を見られます）。',
+    corrupt: 'ドライブの同期ファイルを読めませんでした。ここを押して、日ごとのバックアップから戻してください。'
   }[result.reason];
   if (!why) return null;
   if (lastAlertAt && now - lastAlertAt < DRIVE_ALERT_EVERY) return null;
@@ -501,9 +566,8 @@ export async function listBackups() {
 /** バックアップを1つ読む（画面の「読み込み」と同じ形で返す） */
 export async function getBackup(id) {
   try {
-    const raw = await makeApi(false).download(id);
-    const snap = parseSnapshot(raw);
-    if (!snap) return { ok: false, reason: 'failed', message: 'バックアップを読めませんでした。' };
+    const snap = readSnapshot(await makeApi(false).download(id));
+    if (typeof snap === 'string') return { ok: false, reason: 'failed', message: 'バックアップを読めませんでした。' };
     return { ok: true, data: { app: 'recall', items: snap.items, rich: snap.rich, meta: snap.meta } };
   } catch (e) {
     const err = classifyError(e);

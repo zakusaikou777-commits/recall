@@ -735,20 +735,24 @@ export function foldersFromKininariData(raw) {
  * 気になり帳のフォルダのうち、Recall に無いものをカテゴリとして足す（純粋な関数）。
  * 同じ名前（大文字小文字は区別しない。気になり帳の照合と同じ）のものはそのまま。消したり名前を変えたりはしない。
  * 長すぎる名前は、Recall の上限に切り詰めると気になり帳に別のフォルダができてしまうので取り込まない。
+ * skip … Recall で消した・名前を変えたカテゴリの名前（meta.knSkip）。気になり帳にはフォルダが残っているので、
+ *        足し直すと、消したカテゴリが数秒で戻ってきてしまう。
  */
-export function mergeFolderCats(cats, folders, makeId) {
+export function mergeFolderCats(cats, folders, makeId, skip = []) {
   const have = new Set((cats || []).map(c => String(c.name || '').trim().toLowerCase()));
-  const add = [], tooLong = [];
+  const hide = new Set(Array.isArray(skip) ? skip : []);
+  const add = [], tooLong = [], hidden = [];
   let same = 0;
   for (const f of folders || []) {
     const key = f.name.toLowerCase();
     if (have.has(key)) { same++; continue; }
+    if (hide.has(key)) { hidden.push(f.name); continue; }
     if (f.name.length > CAT_NAME_MAX) { tooLong.push(f.name); continue; }
     const color = f.color || CAT_COLORS[((cats || []).length + add.length) % CAT_COLORS.length];
     add.push({ id: makeId(), name: f.name, color });
     have.add(key);
   }
-  return { cats: [...(cats || []), ...add], added: add.map(c => c.name), same, tooLong };
+  return { cats: [...(cats || []), ...add], added: add.map(c => c.name), same, tooLong, hidden };
 }
 
 /** 気になり帳のデータ（localStorage）をそのタブから読む。undefined はまだ読み込み中・読めないページ */
@@ -812,6 +816,8 @@ export async function readKininariFolders(knUrl) {
        （気になり帳の中でメモを動かしても Recall は変わらない）。
      ・フォルダ（カテゴリ）の一覧は両方向。どちらかで足したものは、もう片方にもできる。
        消したり名前を変えたりは伝えない（片方の操作で、もう片方の中身が消えると取り返しがつかない）。
+       ただし、片方で消したものを、もう片方に残っているからといって作り直すこともしない
+       （Recall で消した分は meta.knSkip、気になり帳で消した分は記録の gone に控える）。
      ・Recall の未分類（c0）＝ 気になり帳の「フォルダなし」。
    やり方: 開いている気になり帳のページの window.__kininariRecall.apply(payload) を呼ぶ
    （取り決めは「Recall ⇄ 気になり帳 フォルダ同期 protocol v1」）。
@@ -819,7 +825,7 @@ export async function readKininariFolders(knUrl) {
    カテゴリを変えるたびに画面の外でタブが開いたり閉じたりして落ち着かないため。
    ============================================================ */
 
-export const KN_SYNC_KEY = 'rcKnSync';          // local: 合わせた記録 { lastOk, sig, pendingAt, last }
+export const KN_SYNC_KEY = 'rcKnSync';          // local: 合わせた記録 { lastOk, sig, pendingAt, last, folders, gone }
 export const KN_SYNC_DELAY_MS = 3000;            // 変えてから合わせるまで待つ（続けて変えたときは1回にまとめる）
 export const KN_SYNC_STALE_MS = 30 * 60000;      // 気になり帳を開いたとき、これより前に合わせたきりなら合わせ直す
 // 開いているタブに気になり帳がまだ出ていないとき（結合アプリ index.html で別のアプリを見ている など）に見直す間隔。
@@ -852,9 +858,27 @@ export function knUrlKey(u) {
  *   cats  … 未分類を除いた全カテゴリ（名前と色）
  *   items … http(s) の全項目（URL はそのまま。f はフォルダ名、未分類・見つからないカテゴリは ""）
  * 同じページが2件あれば先に来た方（getAll は新しい順）を使う。
+ * gone … 気になり帳で消えたフォルダ {名前: そのとき入っていた項目の id}。渡すと気になり帳がフォルダを作り直すので、
+ *        そのカテゴリと、そのときの項目は渡さない。あとから Recall でそのカテゴリに入れた項目は渡す（フォルダもできる）。
  */
-export function buildSyncPayload(items, meta) {
+export function buildSyncPayload(items, meta, gone = {}) {
   const list = (meta && Array.isArray(meta.cats)) ? meta.cats : [];
+  const byId = new Map(list.filter(Boolean).map(c => [c.id, c]));
+  const out = [];
+  const urls = new Set();
+  const used = new Set();
+  for (const it of items || []) {
+    const u = it && typeof it.u === 'string' ? it.u : '';
+    if (!/^https?:\/\//i.test(u)) continue;
+    const key = knUrlKey(u);
+    if (urls.has(key)) continue;
+    urls.add(key);
+    const f = knFolderName(byId.get(it.c));
+    const fkey = f.toLowerCase();
+    if (f && Object.hasOwn(gone, fkey) && (gone[fkey] || []).includes(it.id)) continue;
+    used.add(fkey);
+    out.push({ u, f });
+  }
   const cats = [];
   const seen = new Set();
   for (const c of list) {
@@ -862,20 +886,34 @@ export function buildSyncPayload(items, meta) {
     const key = name.toLowerCase();
     if (!name || seen.has(key)) continue;   // 大文字小文字だけ違う名前は、気になり帳では同じフォルダ
     seen.add(key);
+    if (Object.hasOwn(gone, key) && !used.has(key)) continue;
     cats.push({ name, color: HEX6.test(String((c && c.color) || '')) ? c.color : '' });
   }
-  const byId = new Map(list.filter(Boolean).map(c => [c.id, c]));
-  const out = [];
-  const urls = new Set();
-  for (const it of items || []) {
-    const u = it && typeof it.u === 'string' ? it.u : '';
-    if (!/^https?:\/\//i.test(u)) continue;
-    const key = knUrlKey(u);
-    if (urls.has(key)) continue;
-    urls.add(key);
-    out.push({ u, f: knFolderName(byId.get(it.c)) });
-  }
   return { v: 1, cats, items: out };
+}
+
+/**
+ * 気になり帳で消えた（消した・名前を変えた）フォルダの控えを作り直す（純粋な関数）。
+ *   state.folders … 前に合わせたときのフォルダ名 / names … いまのフォルダ名
+ * 前はあって今は無いものを足し、また現れたもの・Recall のカテゴリに無いものは外す。
+ * 今のフォルダが1つも無いときは足さない（データを消した・まだ読み込んでいないだけかもしれない）。
+ */
+export function knGoneAfter(state, names, items, meta) {
+  const now = new Set((names || []).map(n => String(n || '').trim().toLowerCase()).filter(Boolean));
+  const cats = new Map();
+  for (const c of (meta && Array.isArray(meta.cats)) ? meta.cats : []) {
+    const key = knFolderName(c).toLowerCase();
+    if (key) cats.set(key, [...(cats.get(key) || []), c.id]);
+  }
+  const out = {};
+  for (const [n, ids] of Object.entries((state && state.gone) || {})) if (!now.has(n) && cats.has(n)) out[n] = ids;
+  if (now.size) {
+    for (const n of (state && Array.isArray(state.folders)) ? state.folders : []) {
+      if (now.has(n) || !cats.has(n) || Object.hasOwn(out, n)) continue;
+      out[n] = (items || []).filter(i => cats.get(n).includes(i.c)).map(i => i.id);
+    }
+  }
+  return out;
 }
 
 /**
@@ -982,6 +1020,9 @@ export function knSyncMessage(res) {
     ? `名前が長い ${res.tooLong.length} 件（${res.tooLong.map(n => clip(n, 16)).join('・')}）はカテゴリにできませんでした（カテゴリ名は${CAT_NAME_MAX}文字まで）。`
     : '';
   const added = (res.added && res.added.length) ? `気になり帳のフォルダ ${res.added.length} 件をカテゴリに足しました（${res.added.join('・')}）。` : '';
+  // 片方で消したものは、もう片方に残っていても作り直さない。黙っていると「合っていない」ように見えるので伝える
+  const left = ((res.hidden && res.hidden.length) ? `Recall で消した・名前を変えた ${res.hidden.length} 件（${res.hidden.join('・')}）は足していません（使うときは、同じ名前でカテゴリを足してください）。` : '')
+    + ((res.kept && res.kept.length) ? `気になり帳で消えたフォルダ ${res.kept.length} 件（${res.kept.join('・')}）は作り直していません。` : '');
   if (!res.ok) {
     const base = KN_SYNC_MESSAGE[res.reason] || KN_SYNC_MESSAGE.failed;
     return base + (res.error ? `（${clip(res.error, 120)}）` : '');
@@ -989,7 +1030,7 @@ export function knSyncMessage(res) {
   if (res.old) {
     // 受け口の無い古い気になり帳。フォルダを読んで足すことだけはできる
     return '気になり帳と分類を合わせられませんでした（気になり帳が古い版か、URL が kininari.html を指していません）。フォルダの取り込みだけしました。'
-      + (added || 'フォルダはすべて Recall のカテゴリにあります。') + long;
+      + (added || (left ? '' : 'フォルダはすべて Recall のカテゴリにあります。')) + left + long;
   }
   const parts = [];
   const moved = Math.max(0, Number(res.moved) || 0);
@@ -997,7 +1038,7 @@ export function knSyncMessage(res) {
   if (res.created && res.created.length) parts.push(`気になり帳にフォルダを ${res.created.length} 件作りました（${res.created.join('・')}）。`);
   if (added) parts.push(added);
   if (res.removed && res.removed.length) parts.push(`空になった「${res.removed.join('・')}」フォルダを片付けました。`);
-  return '気になり帳と合わせました。' + (parts.length ? parts.join('') : '変わったところはありません。') + long;
+  return '気になり帳と合わせました。' + (parts.length ? parts.join('') : '変わったところはありません。') + left + long;
 }
 
 /* ---------- 記録（Service Worker が止まっても残るよう local に置く） ---------- */
@@ -1083,8 +1124,9 @@ async function applyInTab(tabId, payload, waitMs) {
 /**
  * 手動のときだけ: 気になり帳を裏のタブで開いて合わせ、閉じる。
  * 受け口の無い古い気になり帳なら、フォルダを読むだけにする（1.10 の「フォルダを取り込む」と同じ）。
+ * prepare … 渡す中身を作る（そのタブで気になり帳のいまのフォルダを見てから決める）
  */
-async function applyInNewTab(base, payload) {
+async function applyInNewTab(base, prepare) {
   let tab = null;
   try { tab = await chrome.tabs.create({ url: base, active: false }); }
   catch (e) { return { reason: 'open', error: String((e && e.message) || e) }; }
@@ -1095,7 +1137,7 @@ async function applyInNewTab(base, payload) {
       await sleep(Math.min(400, KN_SYNC_WAIT.poll));
     }
     if (!(await tabLoaded(tab.id))) return { reason: 'timeout' };
-    const res = await applyInTab(tab.id, payload, KN_SYNC_WAIT.api);
+    const res = await applyInTab(tab.id, await prepare(tab.id), KN_SYNC_WAIT.api);
     if (res) return { res };
     const raw = await readKnData(tab.id);
     const folders = typeof raw === 'string' ? foldersFromKininariData(raw) : null;
@@ -1106,10 +1148,10 @@ async function applyInNewTab(base, payload) {
   }
 }
 
-/** 気になり帳のフォルダを Recall のカテゴリに足す（足すだけ。消したり名前を変えたりはしない） */
+/** 気になり帳のフォルダを Recall のカテゴリに足す（足すだけ。消したり名前を変えたりはしない。消した分は足し直さない） */
 async function addFolderCats(folders) {
   const cur = await getMeta();
-  const r = mergeFolderCats(cur.cats, folders, () => 'c' + newId());
+  const r = mergeFolderCats(cur.cats, folders, () => 'c' + newId(), cur.knSkip);
   if (!r.added.length) return { ...r, ok: true, cats: cur.cats };
   const w = await setMeta({ cats: r.cats });
   if (!w.ok) return { ...r, ok: false, added: [], cats: cur.cats, error: w.error };
@@ -1149,7 +1191,7 @@ let knAgain = null;   // 動いている間に頼まれた自動の回（終わ�
  *   opts.manual  … 設定の「気になり帳と合わせる」。開いていなければ裏のタブで開き、終わったら閉じる
  *   opts.knUrl   … 手動のとき、設定画面で入力中の URL
  * @returns {Promise<{ok:boolean, reason?:string, skipped?:string, moved?:number, created?:string[], removed?:string[],
- *   added?:string[], tooLong?:string[], same?:number, old?:boolean, opened?:boolean, error?:string}>}
+ *   added?:string[], tooLong?:string[], hidden?:string[], kept?:string[], same?:number, old?:boolean, opened?:boolean, error?:string}>}
  */
 export async function syncKininari(opts = {}) {
   if (knRun) {
@@ -1184,9 +1226,21 @@ async function knSyncOnce(opts) {
   if (!origin) return { ok: false, reason: 'nourl' };
   if (!(await canScript(origin))) return { ok: false, reason: 'perm' };   // 自動のときは黙って見送る
 
-  const payload = buildSyncPayload(items, meta);
-  const sig = payloadSig(payload, origin);
   const state = await getKnSyncState();
+  let gone = state.gone || {};
+  let payload = buildSyncPayload(items, meta, gone);
+  let sig = payloadSig(payload, origin);
+  // 呼ぶ直前に、気になり帳のいまのフォルダを見る。前に合わせたときから消えているものは、作り直させない
+  const prepare = async (tabId) => {
+    const raw = await readKnData(tabId);
+    const now = typeof raw === 'string' ? foldersFromKininariData(raw) : null;
+    if (now) {
+      gone = knGoneAfter({ folders: state.folders, gone }, now.map(f => f.name), items, meta);
+      payload = buildSyncPayload(items, meta, gone);
+      sig = payloadSig(payload, origin);
+    }
+    return payload;
+  };
   if (trigger === 'retry' && !state.pendingAt) return { ok: true, skipped: 'nothing' };
   if ((trigger === 'change' || trigger === 'retry') && state.sig === sig) {
     // 前に合わせたときと同じ（変えて、すぐ戻した など）。気になり帳を呼ぶまでもない
@@ -1209,7 +1263,7 @@ async function knSyncOnce(opts) {
   for (const t of tabs) {
     // 読み終えたばかりなら受け口が出るまで待つ。見直しの予約では1回見るだけ（30秒ごとにまた来る）
     const wait = trigger === 'load' ? KN_SYNC_WAIT.api : (trigger === 'retry' ? 0 : KN_SYNC_WAIT.probe);
-    res = await applyInTab(t.id, payload, wait);
+    res = await applyInTab(t.id, await prepare(t.id), wait);
     if (res) break;
   }
 
@@ -1218,7 +1272,7 @@ async function knSyncOnce(opts) {
     if (!manual) reason = tabs.length ? 'noapi' : 'notab';
     else {
       opened = true;
-      const r = await applyInNewTab(base, payload);
+      const r = await applyInNewTab(base, prepare);
       if (r.res) res = r.res;
       else if (r.old) old = r.folders;
       else reason = r.reason || 'failed';
@@ -1232,31 +1286,37 @@ async function knSyncOnce(opts) {
       if (out.ok && !out.old) {
         next.lastOk = Date.now();
         next.sig = out.sig;
+        next.folders = out.folders;
+        next.gone = gone;
         // 合わせている間に入った変更は、まだ届いていない（印を残して、もう一度合わせる）
         if (!(s.pendingAt > startedAt)) next.pendingAt = 0;
       }
       return next;
     });
-    delete out.sig;
+    delete out.sig; delete out.folders;
     return { ...out, opened };
   };
 
   if (old) {
     const m = await addFolderCats(old);
-    return finish({ ok: m.ok, old: true, added: m.added, tooLong: m.tooLong, same: m.same, error: m.error || '' });
+    return finish({ ok: m.ok, old: true, added: m.added, tooLong: m.tooLong, hidden: m.hidden, same: m.same, error: m.error || '' });
   }
   if (!res) return finish({ ok: false, reason });
   if (!res.ok) return finish({ ok: false, reason: 'failed', error: String(res.error || '') });
 
-  const m = await addFolderCats(foldersFromSyncResult(res));
+  const now = foldersFromSyncResult(res);
+  const m = await addFolderCats(now);
+  const cats = { ...meta, cats: m.cats };
+  gone = knGoneAfter({ gone }, now.map(f => f.name), items, cats);   // 作られた・また現れたフォルダは控えから外す
   // 足したカテゴリは気になり帳から来たもの（向こうにはもうある）。足した後の中身を「合わせ済み」として控える
-  const after = m.added.length ? payloadSig(buildSyncPayload(items, { ...meta, cats: m.cats }), origin) : sig;
+  sig = payloadSig(buildSyncPayload(items, m.added.length ? cats : meta, gone), origin);
   return finish({
-    ok: m.ok, sig: after, error: m.error || '',
+    ok: m.ok, sig, folders: now.map(f => f.name.toLowerCase()), error: m.error || '',
     moved: Math.max(0, Number(res.moved) || 0),
     created: Array.isArray(res.created) ? res.created.filter(n => typeof n === 'string') : [],
     removed: Array.isArray(res.removed) ? res.removed.filter(n => typeof n === 'string') : [],
-    added: m.added, tooLong: m.tooLong, same: m.same
+    added: m.added, tooLong: m.tooLong, hidden: m.hidden, same: m.same,
+    kept: meta.cats.map(knFolderName).filter((n, i, a) => n && Object.hasOwn(gone, n.toLowerCase()) && a.indexOf(n) === i)
   });
 }
 

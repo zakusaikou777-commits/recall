@@ -6,13 +6,13 @@
 import {
   getAll, putItem, putItems, makeItem, findByUrl,
   getLastNotified, setLastNotified, syncPush,
-  isDue, domainOf, isSavableUrl, setMeta, getMeta, pickCat,
+  isDue, domainOf, isSavableUrl, setMeta, getMeta, pickCat, dedupePages,
   META_KEY, ITEM_PREFIX, LOCAL_PREFIX, RICH_PREFIX, LOCAL_TOMBS_KEY, WIPE_KEY
 } from './store.js';
 import { collectPageMeta } from './pagemeta.js';
 import {
   sweepClips, adoptRestoredClipTabs, onClipTabUpdated, onClipTabRemoved,
-  enqueueClip, flushClips, queueSummary, resetQueueTries, removeFromQueue,
+  enqueueClip, flushClips, queueSummary, resetQueueTries, removeFromQueue, getQueue,
   clipEnabled, clipStateOf, CLIP_ALARM, RETRY_ALARM, CLIP_MESSAGE,
   syncKininari, knSyncRelevant, markKnSyncPending, onKnTabUpdated, KN_SYNC_DELAY_MS, KN_SYNC_KEY, KN_SYNC_ALARM
 } from './kininari.js';
@@ -208,9 +208,44 @@ function scheduleKnSync() {
   }, KN_SYNC_DELAY_MS);
 }
 
+/**
+ * 増えた項目と同じページがほかにあれば、1件にまとめる。2台の PC で同じページを別々に保存すると、
+ * 同期（Chrome・Google ドライブのどちらでも）で届いたときに2件になるため。
+ * 自分で保存したときは保存の前に重複を確かめているので、ここでは何も起きない。
+ */
+let newIds = new Set(), dedupeTimer = null;
+function noteNewItems(changes, areaName) {
+  if (areaName !== 'local') return;
+  let hit = false;
+  for (const [k, ch] of Object.entries(changes)) {
+    if (k.startsWith(LOCAL_PREFIX) && ch.newValue && !ch.oldValue) { newIds.add(k.slice(LOCAL_PREFIX.length)); hit = true; }
+  }
+  if (!hit) return;
+  clearTimeout(dedupeTimer);
+  dedupeTimer = setTimeout(() => {
+    const ids = [...newIds];
+    newIds = new Set();
+    dedupeNow(ids).catch(() => {});
+  }, 1000);
+}
+async function dedupeNow(ids) {
+  const merged = await dedupePages(ids);
+  if (!merged.length) return;
+  // 消した方が気になり帳への順番待ちだったら、残した方に引き継ぐ（番号も同じにして、二重に登録させない）
+  const q = await getQueue();
+  let again = false;
+  for (const { keep, gone } of merged) {
+    const waiting = q.find(e => gone.includes(e.id));
+    for (const id of gone) await removeFromQueue(id);
+    if (waiting && !keep.kn) { await enqueueClip(keep.id, { nonce: waiting.k }); again = true; }
+  }
+  if (again) flushClips();
+}
+
 let refreshTimer = null;
 chrome.storage.onChanged.addListener((changes, areaName) => {
   const keys = Object.keys(changes);
+  noteNewItems(changes, areaName);
   // 分類の変更は、画面のどこから変えても（ほかの PC から届いても）ここを通る
   if (knSyncRelevant(changes, areaName)) { markKnSyncPending().catch(() => {}); scheduleKnSync(); }
   const touched = keys.some(k => k.startsWith(ITEM_PREFIX) || k.startsWith(LOCAL_PREFIX));

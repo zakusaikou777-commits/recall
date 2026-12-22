@@ -7,6 +7,14 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
+/* 本物の chrome.storage は、書いた値の写しを、オブジェクトのキーを名前順に並べ替えて返す（配列の順番は保つ）。
+   同じにしておかないと、「そのまま JSON にして比べる」「キーの順番を当てにする」不具合を見逃す（1.11.1 で実際に見逃していた） */
+const asStored = (v) => {
+  if (Array.isArray(v)) return v.map(x => (x === undefined ? null : asStored(x)));
+  if (!v || typeof v !== 'object') return v;
+  return Object.fromEntries(Object.keys(v).filter(k => v[k] !== undefined).sort().map(k => [k, asStored(v[k])]));
+};
+
 /* Chrome のストレージを再現するスタブ（sync は本物と同じ上限を課す） */
 function makeArea(limits) {
   const mem = {};
@@ -18,11 +26,11 @@ function makeArea(limits) {
     errors: [],                                  // 握りつぶされた書き込みエラーも後から確かめられるように
     get: async (k) => {
       if (area.latency) await new Promise(r => setTimeout(r, area.latency));
-      if (k === null || k === undefined) return { ...mem };
+      if (k === null || k === undefined) return asStored(mem);
       const keys = [].concat(k);
       const out = {};
       for (const key of keys) if (key in mem) out[key] = mem[key];
-      return out;
+      return asStored(out);
     },
     set: async (obj) => {
       if (area.latency) await new Promise(r => setTimeout(r, area.latency));
@@ -149,7 +157,8 @@ const KN = await import(pathToFileURL(path.join(ROOT, 'kininari.js')).href);
 
 let pass = 0, fail = 0;
 const eq = (name, got, want) => {
-  const ok = JSON.stringify(got) === JSON.stringify(want);
+  // オブジェクトのキーの順番は問わない（本物の chrome.storage が並べ替えて返すため）
+  const ok = JSON.stringify(asStored(got)) === JSON.stringify(asStored(want));
   ok ? pass++ : fail++;
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}` + (ok ? '' : `\n      実際: ${JSON.stringify(got)}\n      期待: ${JSON.stringify(want)}`));
 };
@@ -982,10 +991,10 @@ await resetAll();
 await S.setMeta({ dom: { 'daily.example': 'c1' } });
 for (let i = 0; i < S.DOM_MAX - 1; i++) await S.setMeta({ dom: { ['site' + i + '.example']: 'c2' } });
 await S.setMeta({ dom: { 'daily.example': 'c1' } });          // いま使い直した
-let domKeys = Object.keys((await S.getMeta()).dom);
+let domKeys = S.domOrder(await S.getMeta());
 eq('使い直したドメインは末尾（いちばん新しい）へ', domKeys[domKeys.length - 1], 'daily.example');
 await S.setMeta({ dom: { 'new.example': 'c3' } });
-domKeys = Object.keys((await S.getMeta()).dom);
+domKeys = S.domOrder(await S.getMeta());
 ok('新しいサイトを足しても、使い直したドメインは残る', domKeys.includes('daily.example'));
 ok('いちばん古いものから落ちる', !domKeys.includes('site0.example') && domKeys.length === S.DOM_MAX);
 eq('使い直すとカテゴリも新しい値になる', (await S.setMeta({ dom: { 'daily.example': 'c4' } })).meta.dom['daily.example'], 'c4');
@@ -1189,6 +1198,11 @@ const fakeDrive = {
       return res(200, null, f.content);
     }
     if (m && method === 'DELETE') { this.files.delete(decodeURIComponent(m[1])); return res(204, null, ''); }
+    if (m && method === 'PATCH') {                                  // 名前だけを変える
+      const f = this.files.get(decodeURIComponent(m[1]));
+      f.name = JSON.parse(init.body).name; f.version++;
+      return res(200, { id: f.id });
+    }
     m = u.pathname.match(/^\/upload\/drive\/v3\/files\/([^/]+)$/);
     if (m && method === 'PATCH') {
       const f = this.files.get(decodeURIComponent(m[1]));
@@ -1405,6 +1419,144 @@ ok('許可（トークン）を手放す', fakeDrive.removedTokens.length >= 2);
 eq('控えも消す', await DR.getDriveState(), {});
 await S.removeItems([]);
 await resetAll();
+
+/* ---------- 1.11.1 の回帰テスト ---------- */
+{
+  const tick = () => new Promise(r => setTimeout(r, 5));
+  const driveMeta = () => ({ ...structuredClone(S.DEFAULT_META), s: { ...S.DEFAULT_META.s, sync: false, driveOn: true } });
+  const freshPair = async () => {        // PC A と、Chrome の同期を共有しない PC C を、どちらも空にする
+    await resetAll(driveMeta());
+    await onPcC(async () => { await chrome.storage.local.clear(); await chrome.storage.sync.clear(); await S.replaceMeta(driveMeta()); });
+    fakeDrive.reset();
+  };
+  const roundTrips = async (n) => {      // 何も変えずに A と C が交互に同期したとき、何回アップロードするか
+    const before = fakeDrive.uploads;
+    for (let i = 0; i < n; i++) { await DR.syncDrive(); await onPcC(() => DR.syncDrive()); }
+    return fakeDrive.uploads - before;
+  };
+
+  console.log('\n--- 回帰 1.11.1: カテゴリの比べ方（キーの順番が変わっても同じ） ---');
+  await resetAll();
+  await S.replaceMeta(structuredClone(S.DEFAULT_META));
+  ok('保存して読み直した既定のカテゴリは「触っていない」とみなす', S.isDefaultCats((await S.getMeta()).cats));
+  ok('名前を変えたら「触っていない」ではない', !S.isDefaultCats(S.DEFAULT_META.cats.map((c, i) => (i === 3 ? { ...c, name: '業務' } : c))));
+
+  console.log('\n--- 回帰 1.11.1: 同じ中身なら送り直さない ---');
+  await freshPair();
+  const p1 = S.makeItem({ u: 'https://pair.example/1', t: '1件目', c: 'c1' }, meta);
+  await S.putItems([p1], { [p1.id]: { th: 'https://pair.example/old.png', si: '古い' } });
+  await DR.syncDrive();
+  await onPcC(() => DR.syncDrive());
+  eq('何も変えなければ、2台が何度同期しても送らない', await roundTrips(3), 0);
+  await tick();
+  await onPcC(async () => { const it = (await S.getAll()).items[0]; await S.putItems([{ ...it, n: 'C で編集' }], { [it.id]: { th: 'https://pair.example/new.png', si: '新しい' } }); await DR.syncDrive(); });
+  await DR.syncDrive();
+  eq('新しくなったサムネイルがほかの PC に届く', (await S.getAll()).rich[p1.id], { si: '新しい', th: 'https://pair.example/new.png' });
+  eq('届いたあとも送り合わない', await roundTrips(3), 0);
+  await localArea.set({ ['R:' + p1.id]: { si: 'A だけ違う' } });         // 項目は同じ時刻で、付随情報だけ違う
+  const settle = await roundTrips(1);
+  ok('付随情報だけが違う2台も、1往復でそろう', settle <= 1 && await roundTrips(3) === 0);
+  eq('同じ時刻ならドライブの方にそろう', (await S.getAll()).rich[p1.id].si, '新しい');
+  await S.setMeta({ cats: (await S.getMeta()).cats.map(c => (c.id === 'c3' ? { ...c, name: '業務' } : c)) });
+  await DR.syncDrive();
+  eq('カテゴリ名を変えた PC は、それをドライブに載せる', fakeDrive.remote().meta.cats.find(c => c.id === 'c3').name, '業務');
+  eq('カテゴリ名の違う2台が、互いを書き換え合わない', await roundTrips(3), 0);
+
+  console.log('\n--- 回帰 1.11.1: ドライブの同期ファイルが壊れているとき ---');
+  await freshPair();
+  await S.putItems([S.makeItem({ u: 'https://broken.example/1', t: '大事' }, meta)]);
+  await DR.syncDrive();
+  const bf = fakeDrive.byName(DR.DRIVE_FILE)[0];
+  const cut = bf.content.slice(0, bf.content.length >> 1);
+  bf.content = cut; bf.version++;
+  const br = await onPcC(() => DR.syncDrive());
+  eq('空の PC は止まって知らせる', [br.ok, br.reason], [false, 'corrupt']);
+  eq('壊れたファイルには触らない（空の内容で上書きしない）', fakeDrive.byName(DR.DRIVE_FILE).map(f => f.content), [cut]);
+  ok('止まったことを通知する', !!DR.driveAlertFor(br, 0, Date.now()));
+  const br2 = await DR.syncDrive();
+  eq('中身のある PC は、新しいファイルを作って続ける', [br2.ok, fakeDrive.remote().items.length], [true, 1]);
+  eq('壊れたファイルは消さずに、名前を変えて残す', [...fakeDrive.files.values()].filter(f => f.name.startsWith(DR.BROKEN_PREFIX)).map(f => f.content), [cut]);
+  ok('そのあとは空の PC にも届く', (await onPcC(() => DR.syncDrive())).ok && (await onPcC(() => S.getAll())).items.length === 1);
+  await freshPair();
+  fakeDrive.add(DR.DRIVE_FILE, '');
+  ok('作っただけでまだ空のファイルは、壊れたとはみなさない', (await DR.syncDrive()).ok);
+
+  console.log('\n--- 回帰 1.11.1: 設定をドライブから戻すのは、初めてつないだときだけ ---');
+  await freshPair();
+  await DR.syncDrive();                                    // まだ1件も無いうちにつないだ
+  await S.setMeta({ s: { hour: 22, knUrl: 'https://kn.example/k.html' } });
+  await DR.syncDrive({ force: true });
+  eq('0件のまま設定を変えて「今すぐ同期」しても、前の設定に戻らない', [(await S.getMeta()).s.hour, (await S.getMeta()).s.knUrl], [22, 'https://kn.example/k.html']);
+
+  console.log('\n--- 回帰 1.11.1: 設定を戻しても、ドライブとのつながりは変えない ---');
+  const back = S.sanitizeSettings({ driveOn: false, hour: 20 }, { ...S.DEFAULT_META.s, driveOn: true }, { cats: S.DEFAULT_META.cats, knCats: ['調べる'] });
+  eq('driveOn はそのまま、ほかの設定は戻る', [back.s.driveOn, back.s.hour], [true, 20]);
+
+  console.log('\n--- 回帰 1.11.1: 同じページを1件にまとめる ---');
+  const two = [
+    { ...S.makeItem({ id: 'first', u: 'https://same.example/p', t: '先', n: 'メモA', g: ['a'], c: 'c1', s: 1, b: 3, rv: 5, d: 111, f: 0 }, meta), cr: 1000, up: 2000 },
+    { ...S.makeItem({ id: 'later', u: 'https://www.same.example/p?utm_source=x', t: 'あと', n: 'メモB', g: ['b'], c: 'c2', s: 0, b: 0, rv: 0, d: 222, f: 1 }, meta), cr: 1500, up: 3000 }
+  ];
+  const ms = S.mergeSamePage(two);
+  eq('残すのは先に保存した方', [ms.item.id, ms.item.cr, ms.gone], ['first', 1000, ['later']]);
+  eq('タイトル・カテゴリは最後に触った方', [ms.item.t, ms.item.c], ['あと', 'c2']);
+  ok('メモは両方残る', ms.item.n.includes('メモA') && ms.item.n.includes('メモB'));
+  eq('タグは両方・お気に入りはどちらか', [[...ms.item.g].sort(), ms.item.f], [['a', 'b'], 1]);
+  eq('復習の進み具合は回数の多い方', [ms.item.s, ms.item.b, ms.item.rv, ms.item.d], [1, 3, 5, 111]);
+  eq('並び順が逆でも同じ結果（どの PC でまとめても同じ）', S.mergeSamePage([...two].reverse()), ms);
+  const knTwo = S.mergeSamePage([two[0], { ...two[1], kn: 9, knc: 1, knk: 'k1' }]);
+  eq('気になり帳に送った方の URL と番号を残す', [knTwo.item.u, knTwo.item.kn, knTwo.item.knc, knTwo.item.knk], [two[1].u, 9, 1, 'k1']);
+  await freshPair();
+  const dA = S.makeItem({ u: 'https://dup.example/x', t: 'A で保存', n: 'Aのメモ' }, meta);
+  await S.putItems([dA]); await DR.syncDrive(); await tick();
+  const dC = S.makeItem({ u: 'https://dup.example/x?utm_source=mail', t: 'C で保存', n: 'Cのメモ' }, meta);
+  await onPcC(async () => { await S.putItems([dC]); await DR.syncDrive(); await S.dedupePages([dA.id]); await DR.syncDrive(); });
+  await DR.syncDrive();
+  eq('2台で同じページを保存しても、同期すると1件になる', [(await S.getAll()).items.map(i => i.id), (await onPcC(() => S.getAll())).items.map(i => i.id)], [[dA.id], [dA.id]]);
+  await S.putItems([{ ...dA, id: 'old1' }, { ...dA, id: 'old2' }]);
+  eq('いま増えた項目に関わらない重複には触らない', [await S.dedupePages(['ほか']), (await S.getAll()).items.length], [[], 3]);
+
+  console.log('\n--- 回帰 1.11.1: 間隔を変えたときの次回の予定 ---');
+  const dd = (it) => Math.round((new Date(S.dueForInterval(it, meta)).setHours(0, 0, 0, 0) - new Date().setHours(0, 0, 0, 0)) / 86400000);
+  eq('固定の間隔ならその日数', dd({ iv: 5, s: 1, b: 3 }), 5);
+  eq('自動なら、いまの段の日数', dd({ iv: 0, s: 1, b: 2 }), S.DEFAULT_STEPS[2]);
+  eq('まだ復習していなければ、最初の復習まで', dd({ iv: 0, s: 0, b: 0 }), meta.s.firstDelay ?? 1);
+
+  console.log('\n--- 回帰 1.11.1: 設定が大きくなりすぎても保存できる ---');
+  await resetAll();
+  const wide = Array.from({ length: 50 }, (_, i) => ({ id: 'cat' + i, name: 'とても長いカテゴリの名前その' + i, color: '#123456' }));
+  await S.setMeta({ cats: [S.DEFAULT_META.cats[0], ...wide] });
+  for (let i = 0; i < S.DOM_MAX; i++) await S.setMeta({ dom: { [`long-domain-name-for-size-check-${i}.example.com`]: 'cat1' } });
+  const big = await S.setMeta({ s: { hour: 7 } });
+  ok('カテゴリが多くても、ドメインの記憶を減らして保存する', big.ok && big.meta.cats.length === 51 && big.meta.s.hour === 7);
+  eq('いちばん新しいドメインは残る', S.domOrder(big.meta).at(-1), `long-domain-name-for-size-check-${S.DOM_MAX - 1}.example.com`);
+
+  console.log('\n--- 回帰 1.11.1: 消した・名前を変えたカテゴリを、気になり帳から足し直さない ---');
+  const km = { cats: [{ id: 'c0', name: '未分類' }, { id: 'c1', name: '学習' }], knSkip: [] };
+  eq('消した名前を控える（前後の空白・大文字小文字は区別しない）', S.knSkipAfter(km, [' Work ', '仕事']), ['work', '仕事']);
+  eq('同じ名前のカテゴリをまた足したら、控えから外す', S.knSkipAfter({ ...km, cats: [...km.cats, { id: 'c9', name: '仕事' }], knSkip: ['work', '仕事'] }), ['work']);
+  eq('控えには上限がある（古いものから忘れる）', S.knSkipAfter(km, Array.from({ length: 40 }, (_, i) => 'n' + i)).length, S.KN_SKIP_MAX);
+  const mf = KN.mergeFolderCats(km.cats, [{ name: '仕事' }, { name: '料理' }, { name: '学習' }], () => 'cN', ['仕事']);
+  eq('控えにある名前は足さず、ほかは足す', [mf.added, mf.hidden, mf.same], [['料理'], ['仕事'], 1]);
+  ok('足さなかったことを伝える', KN.knSyncMessage({ ok: true, moved: 0, created: [], added: [], hidden: ['仕事'] }).includes('仕事'));
+
+  console.log('\n--- 回帰 1.11.1: 気になり帳で消したフォルダを、Recall から作り直さない ---');
+  const gm = { cats: [{ id: 'c0', name: '未分類' }, { id: 'c1', name: '学習', color: '#111111' }, { id: 'c2', name: '仕事', color: '#222222' }] };
+  const gi = [{ id: 'a', u: 'https://g.example/a', c: 'c2' }, { id: 'b', u: 'https://g.example/b', c: 'c1' }];
+  const gone = KN.knGoneAfter({ folders: ['学習', '仕事'] }, ['学習'], gi, gm);
+  eq('前にあって今は無いフォルダと、そのときの項目を控える', gone, { 仕事: ['a'] });
+  const gp = KN.buildSyncPayload(gi, gm, gone);
+  eq('そのカテゴリと項目は渡さない', [gp.cats.map(c => c.name), gp.items.map(i => i.u)], [['学習'], ['https://g.example/b']]);
+  const gp2 = KN.buildSyncPayload([...gi, { id: 'new', u: 'https://g.example/new', c: 'c2' }], gm, gone);
+  eq('あとからそのカテゴリに入れた項目は渡す（フォルダもできる）', [gp2.cats.map(c => c.name), gp2.items.map(i => i.f)], [['学習', '仕事'], ['学習', '仕事']]);
+  eq('また現れたら控えから外す', KN.knGoneAfter({ gone }, ['学習', '仕事'], gi, gm), {});
+  eq('Recall のカテゴリから無くなったら控えから外す', KN.knGoneAfter({ gone }, ['学習'], gi, { cats: gm.cats.slice(0, 2) }), {});
+  eq('フォルダが1つも読めないときは「消えた」とみなさない', KN.knGoneAfter({ folders: ['学習', '仕事'] }, [], gi, gm), {});
+
+  await onPcC(async () => { await chrome.storage.local.clear(); await chrome.storage.sync.clear(); });
+  fakeDrive.reset();
+  await resetAll();
+}
 
 /* ---------- 1.9.0: 気になり帳との連携のすき間 ---------- */
 console.log('\n--- 気になり帳へ送る: 段位を気になり帳の間隔にそろえる ---');
